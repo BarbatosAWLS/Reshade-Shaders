@@ -11,6 +11,7 @@
 '-----------------------------------------------------*/
 
 #include ".\Includes\bb_reshade.fxh"
+#define _BABA_COLOR_CONTROLS 1
 #include ".\Includes\bb_colorspace.fxh"
 
 //----------|
@@ -156,7 +157,6 @@ struct VS_OUTPUT
 // :: Functions ::|
 //----------------|
 
-// Helper for VIG
 float ScaleFun(float v, float mean_i)
 {
     float r = 1.0 - (mean_i * 0.999999);
@@ -196,7 +196,6 @@ void PS_CalcMeansV(VS_OUTPUT input, out float2 mean_corr : SV_Target)
     float step = max(1.0, Radius / 3.0);
     
     float2 sum = 0.0;
-    // r = Mean, g = Corr
     float count = 0.0;
 
     for (float y = -Radius; y <= Radius; y += step)
@@ -215,7 +214,6 @@ void PS_GuidedFilterResult(VS_OUTPUT input, out float base_layer : SV_Target)
     float mean_I = stats.r;
     float corr_I = stats.g;
     
-    // Variance = E(I^2) - (E(I))^2
     float var_I = corr_I - mean_I * mean_I;
     float a = var_I / (var_I + Epsilon);
 
@@ -257,7 +255,6 @@ float3 PS_FinalCombine(VS_OUTPUT input) : SV_Target
     Base = max(Base, 1e-5);
     float R_val = log(L) - log(Base);
 
-    // SRS: Selective Reflectance Scaling
     float scene_mean = EnableAdaptation ?
         tex2Dfetch(sTexAdapt, 0).r : ManualExposure;
 
@@ -268,7 +265,6 @@ float3 PS_FinalCombine(VS_OUTPUT input) : SV_Target
         R_new = R_val * factor;
     }
     
-    // VIG: Virtual Illumination
     float inv_L = 1.0 - L;
     float v1 = 0.2;
     float v3 = scene_mean;
@@ -276,7 +272,6 @@ float3 PS_FinalCombine(VS_OUTPUT input) : SV_Target
     float v5 = 0.8;
     float v4 = 0.5 * (v3 + v5);
     
-    // Tone Mapping / Fusion Accumulators
     float A = 0.0;
     float B = 0.0;
     float exp_R_new = exp(R_new);
@@ -289,7 +284,6 @@ float3 PS_FinalCombine(VS_OUTPUT input) : SV_Target
         float I_k = (1.0 + fvk) * (L + fvk * inv_L);
         float Lk = exp_R_new * I_k;
 
-        // if (i < 3) wk = I_k; else wk = 0.5 * (1.0 - I_k);
         float wk = (i < 3) ? I_k : 0.5 * (1.0 - I_k);
         wk = clamp(wk, 0.001, 1.0);
 

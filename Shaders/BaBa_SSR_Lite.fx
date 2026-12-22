@@ -1,13 +1,12 @@
 /*----------------------------------------------|
 | ::          Barbatos SSR  LITE             :: |
 '-----------------------------------------------|
-| Version: 2.0.2                                |
+| Version: 2.1.0                                |
 | Author: Barbatos                              |
 | License: MIT                                  |
 '----------------------------------------------*/
 
 #include ".\Includes\bb_reshade.fxh"
-#include ".\Includes\bb_ui.fxh"
 #define _BABA_USE_HALF 1
 #include ".\Includes\bb_common.fxh"
 #include ".\Includes\bb_colorspace.fxh"
@@ -18,27 +17,53 @@
 #include ".\Includes\bb_mv.fxh"
 #include ".\Includes\bb_taa.fxh"
 #include ".\Includes\bb_vertex.fxh"
+#include ".\Includes\bb_ssr.fxh"
 
 //----------|
 // :: UI :: |
 //----------|
 
-// Reflections
 uniform float Intensity <
     ui_category = "Reflections";
     ui_label = "Intensity";
-    ui_tooltip = "Overall strength of screen-space reflections.";
+    ui_tooltip = "Overall strength of the reflections.";
     ui_type = "drag";
     ui_min = 0.0; ui_max = 2.0; ui_step = 0.01;
 > = 1.0;
 
-uniform float THICKNESS_THRESHOLD <
+uniform int ReflectionMode <
     ui_category = "Reflections";
-    ui_label = "Thickness";
-    ui_tooltip = "Estimates depth thickness for ray hits. Higher values reduce missed reflections.";
+    ui_label = "Surfaces";
+    ui_tooltip = "Which surfaces reflect.";
+    ui_type = "combo";
+    ui_items = "Floors Only\0Walls Only\0Ceilings Only\0Floors & Ceilings\0All Surfaces\0";
+> = 0;
+
+BLENDING_COMBO(BlendMode, "Blend Mode", SSR_BLEND_TOOLTIP, "Reflections", false, 0, 0)
+
+uniform int RaySteps <
+    ui_category = "Reflections";
+    ui_label = "Ray Steps";
+    ui_tooltip = "Higher catches thinner objects, but costs more. It does not reach farther.";
     ui_type = "drag";
-    ui_min = 0.001; ui_max = 0.6; ui_step = 0.001;
-> = 0.003;
+    ui_min = 8; ui_max = 64; ui_step = 1;
+> = 16;
+
+uniform int RayCount <
+    ui_category = "Reflections";
+    ui_label = "Rays per Pixel";
+    ui_tooltip = "Higher = less noise, but costs more.";
+    ui_type = "drag";
+    ui_min = 1; ui_max = 4; ui_step = 1;
+> = 1;
+
+uniform float RenderScale <
+    ui_category = "Reflections";
+    ui_label = "Resolution";
+    ui_tooltip = "Internal resolution of the reflections. Lower = faster.";
+    ui_type = "drag";
+    ui_min = 0.3; ui_max = 1.0; ui_step = 0.05;
+> = 0.5;
 
 uniform float FadeDistance <
     ui_category = "Reflections";
@@ -48,192 +73,157 @@ uniform float FadeDistance <
     ui_min = 0.0; ui_max = 5.0; ui_step = 0.01;
 > = 4.999;
 
-uniform int ReflectionMode <
-    ui_category = "Reflections";
-    ui_label = "Surface Target Mode";
-    ui_tooltip = "Restrict reflections to floors, walls, ceilings, or all surfaces.";
-    ui_type = "combo";
-    ui_items = "Floors Only\0Walls Only\0Ceilings Only\0Floors & Ceilings\0All Surfaces\0";
-> = 0;
-
-uniform float OrientationThreshold <
-    ui_category = "Reflections";
-    ui_label = "Surface Angle Threshold";
-    ui_type = "drag";
-    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
-> = 0.5;
-
-uniform int RayCount <
-    ui_category = "Reflections";
-    ui_label = "Rays per Pixel";
-    ui_type = "drag";
-    ui_min = 1; ui_max = 4; ui_step = 1;
-> = 1;
-
-uniform int RaySteps <
-    ui_category = "Reflections";
-    ui_label = "Ray Steps";
-    ui_tooltip = "More steps = finer march along the SSR range (not farther).";
-    ui_type = "drag";
-    ui_min = 8; ui_max = 64; ui_step = 1;
-> = 16;
-
-uniform bool EnableRayJitter <
-    ui_category = "Reflections";
-    ui_label = "Enable Ray Jitter";
-    ui_tooltip = "Trades banding for noise (smoothed by the denoiser).";
-> = true;
-
-uniform float RenderScale <
-    ui_category = "Reflections";
-    ui_label = "Resolution Scale";
-    ui_tooltip = "Internal reflection resolution. Lower = faster.";
-    ui_type = "drag";
-    ui_min = 0.1; ui_max = 1.0; ui_step = 0.001;
-> = 0.5;
-
 uniform float VERTICAL_FOV <
     ui_category = "Reflections";
     ui_label = "Game FOV";
-    ui_tooltip = "Must match the game vertical FOV for correct alignment.";
+    ui_tooltip = "Must match the vertical FOV of the game.";
     ui_type = "drag";
     ui_min = 15.0; ui_max = 120.0; ui_step = 0.1;
 > = 60.0;
 
-// Material
 uniform float SurfaceGlossiness <
     ui_category = "Material";
-    ui_label = "Glossiness";
-    ui_tooltip = "0 = mirror-sharp reflections. Soft cone sampling is intentionally limited in Lite.";
+    ui_label = "Roughness";
+    ui_tooltip = "0 = Mirror\n1 = Fully rough";
     ui_type = "drag";
     ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
 > = 0.0;
 
-uniform float Metallic <
-    ui_category = "Material";
-    ui_label = "Metallic";
-    ui_type = "drag";
-    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
-> = 0.2;
-
 uniform float DIELECTRIC_REFLECTANCE <
     ui_category = "Material";
-    ui_label = "Dielectric Reflectance (F0)";
-    ui_tooltip = "Base front-facing reflectivity for non-metals. 0.04 is physically typical.";
+    ui_label = "Reflectance (F0)";
+    ui_tooltip = "Reflectivity seen head-on. 0.04 is typical of non-metals.";
     ui_type = "drag";
     ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
 > = 0.04;
 
-// Denoiser
+uniform float Metallic <
+    ui_category = "Material";
+    ui_label = "Metallic";
+    ui_tooltip = "Tints the reflection with the surface color.\n0 = Plastic, 1 = Metal";
+    ui_type = "drag";
+    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
+> = 0.2;
+
 uniform bool EnableSmoothing <
     ui_category = "Denoiser";
-    ui_label = "Enable Temporal Accumulation";
-    ui_tooltip = "Uses previous frames to denoise reflections.";
+    ui_label = "Temporal Denoiser";
+    ui_tooltip = "Cleans the noise with up to 32 previous frames, fewer in motion.";
 > = true;
 
 uniform bool EnableAntiSmear <
     ui_category = "Denoiser";
     ui_label = "Reduce Motion Smearing";
+    ui_tooltip = "Less ghosting in motion, slightly more noise.";
 > = false;
 
-uniform int MaxFrames <
+uniform bool EnableRayJitter <
     ui_category = "Denoiser";
-    ui_label = "Max Accumulation Frames";
-    ui_type = "slider";
-    ui_min = 4; ui_max = 128; ui_step = 1;
-> = 24;
-
-// Color Grading
-BLENDING_COMBO(BlendMode, "Blend Mode", "Select how reflections are composited. Mode 0 is physically based (PBR).", "Color Grading", false, 0, 0)
+    ui_label = "Ray Jitter";
+    ui_tooltip = "Trades banding for noise, which the denoiser removes.";
+> = true;
 
 uniform float Preserve_Scene_Highlights <
-    ui_category = "Color Grading";
+    ui_category = "Color";
+    ui_category_closed = true;
     ui_label = "Preserve Scene Highlights";
+    ui_tooltip = "Keeps bright lights from being darkened by reflections.";
     ui_type = "drag";
     ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
 > = 0.0;
 
-uniform bool Use_Color_Temperature <
-    ui_category = "Color Grading";
-    ui_label = "Use Kelvin Temperature Tint";
-> = false;
-
-uniform float Color_Temperature <
-    ui_category = "Color Grading";
-    ui_label = "Temperature (Kelvin)";
-    ui_type = "drag";
-    ui_min = 1500.0; ui_max = 15000.0; ui_step = 10.0;
-> = 6500.0;
-
 uniform float SSR_Vibrance <
-    ui_category = "Color Grading";
+    ui_category = "Color";
     ui_label = "Vibrance";
+    ui_tooltip = "Color saturation of the reflections.";
     ui_type = "drag";
     ui_min = 0.0; ui_max = 10.0; ui_step = 0.1;
 > = 1.0;
 
 uniform float SSR_Contrast <
-    ui_category = "Color Grading";
+    ui_category = "Color";
     ui_label = "Contrast";
+    ui_tooltip = "Contrast of the reflections.";
     ui_type = "drag";
     ui_min = 0.0; ui_max = 2.0; ui_step = 0.01;
 > = 1.0;
 
+uniform float Color_Temperature <
+    ui_category = "Color";
+    ui_label = "Temperature (Kelvin)";
+    ui_tooltip = "Lower = warm, higher = cool.\n6500 = Off";
+    ui_type = "drag";
+    ui_min = 1500.0; ui_max = 15000.0; ui_step = 10.0;
+> = 6500.0;
+
 uniform float3 SSR_Tint <
-    ui_category = "Color Grading";
-    ui_label = "Global Tint";
+    ui_category = "Color";
+    ui_label = "Tint";
+    ui_tooltip = "Color multiplied over the reflections.";
     ui_type = "color";
 > = float3(1.0, 1.0, 1.0);
 
 uniform float3 SSR_Shadow_Tint <
-    ui_category = "Color Grading";
+    ui_category = "Color";
     ui_label = "Shadow Tint";
+    ui_tooltip = "Tint of the dark areas.";
     ui_type = "color";
 > = float3(1.0, 1.0, 1.0);
 
 uniform float3 SSR_Highlight_Tint <
-    ui_category = "Color Grading";
+    ui_category = "Color";
     ui_label = "Highlight Tint";
+    ui_tooltip = "Tint of the bright areas.";
     ui_type = "color";
 > = float3(1.0, 1.0, 1.0);
 
 uniform float SSR_Split_Balance <
-    ui_category = "Color Grading";
+    ui_category = "Color";
     ui_label = "Split Tint Balance";
+    ui_tooltip = "Point between Shadow Tint and Highlight Tint.";
     ui_type = "drag";
     ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
 > = 0.5;
 
-// Advanced
-uniform float Vegetation_Protection <
+uniform float THICKNESS_THRESHOLD <
     ui_category = "Advanced";
     ui_category_closed = true;
-    ui_label = "Vegetation Masking";
-    ui_tooltip = "Disables reflections on erratic depth (leaves/grass).";
+    ui_label = "Thickness";
+    ui_tooltip = "Assumed thickness of objects.\nHigher fills missing reflections, too high reflects what is hidden behind.";
     ui_type = "drag";
-    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
-> = 0.0;
+    ui_min = 0.001; ui_max = 0.6; ui_step = 0.001;
+> = 0.003;
+
+uniform bool EnableRayFallback <
+    ui_category = "Advanced";
+    ui_label = "Sky Fallback";
+    ui_tooltip = "Fills reflections of the sky that miss the geometry.";
+> = true;
 
 uniform float EDGE_MASK_THRESHOLD <
     ui_category = "Advanced";
-    ui_label = "Geometry Edge Masking";
+    ui_label = "Edge Masking";
+    ui_tooltip = "Fades reflections at the edges of objects.";
     ui_type = "drag";
     ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
 > = 1.0;
 
+uniform float OrientationThreshold <
+    ui_category = "Advanced";
+    ui_label = "Surface Angle";
+    ui_tooltip = "Angle that separates walls from floors and ceilings.";
+    ui_type = "drag";
+    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
+> = 0.5;
+
+
 uniform int ViewMode <
     ui_category = "Advanced";
     ui_label = "Debug View";
+    ui_tooltip = "Shows an internal pass instead of the final image.";
     ui_type = "combo";
-    ui_items = "Off\0Reflections Only\0Motion Vectors\0Raw LowRes\0";
+    ui_items = "Off\0Reflections Only\0";
 > = 0;
-
-#ifndef BUFFER_COLOR_SPACE
-#define BUFFER_COLOR_SPACE 0
-#endif
-
-#define SSR_MAX_DIST 4.0
-static const float SSR_DIST_FADE = 10.0;
 
 //----------------|
 // :: Textures :: |
@@ -241,27 +231,12 @@ static const float SSR_DIST_FADE = 10.0;
 
 namespace BaBa_SSR_Lite
 {
-#if _BABA_USE_LAUNCHER
     sampler sNormal
     {
         Texture = BaBa_Launcher::NormalMap;
         MagFilter = LINEAR;
         MinFilter = LINEAR;
     };
-#else
-    texture Normal
-    {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = RGBA16F;
-    };
-    sampler sNormal
-    {
-        Texture = Normal;
-        MagFilter = LINEAR;
-        MinFilter = LINEAR;
-    };
-#endif
 
     texture Accum
     {
@@ -274,6 +249,43 @@ namespace BaBa_SSR_Lite
         Texture = Accum;
         MagFilter = LINEAR;
         MinFilter = LINEAR;
+    };
+
+    texture GBufLow
+    {
+        Width = BUFFER_WIDTH;
+        Height = BUFFER_HEIGHT;
+        Format = RGBA16F;
+    };
+    sampler sGBufLow
+    {
+        Texture = GBufLow;
+        AddressU = Clamp;
+        AddressV = Clamp;
+        MagFilter = POINT;
+        MinFilter = POINT;
+    };
+
+    texture HistoryLength0
+    {
+        Width = BUFFER_WIDTH;
+        Height = BUFFER_HEIGHT;
+        Format = R16F;
+    };
+    sampler sHistoryLength0
+    {
+        Texture = HistoryLength0;
+    };
+
+    texture HistoryLength1
+    {
+        Width = BUFFER_WIDTH;
+        Height = BUFFER_HEIGHT;
+        Format = R16F;
+    };
+    sampler sHistoryLength1
+    {
+        Texture = HistoryLength1;
     };
 
     texture History0
@@ -332,23 +344,6 @@ namespace BaBa_SSR_Lite
         MinFilter = LINEAR;
     };
 
-    texture TexColorCopy
-    {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = RGBA8;
-        MipLevels = 8;
-    };
-    sampler sTexColorCopy
-    {
-        Texture = TexColorCopy;
-        AddressU = Clamp;
-        AddressV = Clamp;
-        MagFilter = LINEAR;
-        MinFilter = LINEAR;
-        MipFilter = LINEAR;
-    };
-
 #include ".\Includes\bb_bluenoise.fxh"
 
     texture RS_Prev
@@ -373,109 +368,44 @@ namespace BaBa_SSR_Lite
         VS_Barbatos_FullScreen(id, outStruct, VERTICAL_FOV);
     }
 
-    //----------------|
-    // :: Functions ::|
-    //----------------|
-
-    float3 CalculateNormal(float2 uv, float2 pScale)
+    void VS_LowRes(in uint id : SV_VertexID, out VS_OUTPUT outStruct)
     {
-        // Keep the same view-space convention as the shared Launcher normal.
-        return NM_CalculateNormal(uv, pScale);
+        VS_Barbatos_LowRes(id, outStruct, VERTICAL_FOV, RenderScale);
     }
 
-    // All reads of the shared g-buffer go through this helper: the Launcher's
-    // NormalMap is full-resolution, the legacy local texture is RenderScale-packed.
-    float4 SampleSharedGBuffer(float2 fullResUV)
+    void VS_LowResEven(in uint id : SV_VertexID, out VS_OUTPUT outStruct)
     {
-#if _BABA_USE_LAUNCHER
-        return GetLod(sNormal, fullResUV);
-#else
-        return GetLod(sNormal, fullResUV * RenderScale);
-#endif
+        VS_Barbatos_LowRes(id, outStruct, VERTICAL_FOV, ((uint(FRAME_COUNT) % 2u) == 0u) ? RenderScale : 0.0);
     }
 
-    float GetOrientationIntensity(float3 normal)
+    void VS_LowResOdd(in uint id : SV_VertexID, out VS_OUTPUT outStruct)
     {
-        bool showFloor = false;
-        bool showWall = false;
-        bool showCeil = false;
-        switch (ReflectionMode)
-        {
-            case 0: showFloor = true; break;
-            case 1: showWall = true; break;
-            case 2: showCeil = true; break;
-            case 3: showFloor = true; showCeil = true; break;
-            default: showFloor = true; showWall = true; showCeil = true; break;
-        }
-
-        float intensity = 0.0;
-        if (normal.y > OrientationThreshold && showFloor)
-            intensity = 1.0;
-        else if (normal.y < -OrientationThreshold && showCeil)
-            intensity = 1.0;
-        else if (abs(normal.y) <= OrientationThreshold && showWall)
-            intensity = 1.0;
-        return intensity;
+        VS_Barbatos_LowRes(id, outStruct, VERTICAL_FOV, ((uint(FRAME_COUNT) % 2u) != 0u) ? RenderScale : 0.0);
     }
 
     //--------------------|
     // :: Pixel Shaders ::|
     //--------------------|
 
-    void PS_CopyColor(VS_OUTPUT input, out float4 outColor : SV_Target)
-    {
-        outColor = GetColor(input.uv);
-    }
 
-    void PS_GenNormals(VS_OUTPUT input, out float4 outNormal : SV_Target)
-    {
-        outNormal = 0.0;
-        if (any(input.uv > RenderScale))
-            discard;
-        float2 viewUV = input.uv / RenderScale;
-
-        float d = GetDepth(viewUV);
-        if (d >= 0.999)
-        {
-            outNormal = float4(0, 0, 1, d);
-            return;
-        }
-
-        float3 normal = CalculateNormal(viewUV, input.pScale);
-        if (Vegetation_Protection > 0.0)
-        {
-            float2 p = bb::PixelSize * 1.5;
-            float dX = abs(GetDepth(viewUV + float2(p.x, 0)) - d);
-            float dY = abs(GetDepth(viewUV + float2(0, p.y)) - d);
-            float dX_inv = abs(GetDepth(viewUV - float2(p.x, 0)) - d);
-            float dY_inv = abs(GetDepth(viewUV - float2(0, p.y)) - d);
-            float depthNoise = dX + dY + dX_inv + dY_inv;
-            float threshold = (1.0 - Vegetation_Protection) * 0.05;
-            if (depthNoise > threshold)
-                normal = float3(0.0, 0.0, -1.0);
-        }
-
-        outNormal = float4(normal, d);
-    }
-
-    void PS_Trace(VS_OUTPUT input, out float4 outSSR : SV_Target)
+    void PS_Trace(VS_OUTPUT input, out float4 outSSR : SV_Target0, out float4 outGBuf : SV_Target1)
     {
         outSSR = 0.0;
+        outGBuf = 0.0;
         if (any(input.uv > RenderScale))
             discard;
         float2 viewUV = input.uv / RenderScale;
 
-        float4 gbuffer = SampleSharedGBuffer(viewUV);
+        float4 gbuffer = GetLod(sNormal, viewUV);
+        outGBuf = gbuffer;
         float depth = gbuffer.a;
         if (depth >= 0.999)
             return;
 
-        float3 normal = normalize(gbuffer.rgb);
-        float orientationIntensity = GetOrientationIntensity(normal);
-        if (orientationIntensity <= 0.0)
+        float3 normal = NM_SafeNormalize(gbuffer.rgb);
+        if (!SSR_IsReflectiveSurface(normal, ReflectionMode, OrientationThreshold))
             return;
 
-        // Same convention as BaBa_SSR: viewDir points toward the camera
         float3 viewPos = UVToViewPos(viewUV, depth, input.pScale);
         float3 viewDir = -normalize(viewPos);
 
@@ -484,14 +414,16 @@ namespace BaBa_SSR_Lite
         float4 bn = tex2Dlod(sTexBlueNoise, float4(bn_uv, 0, 0));
         float ray_jitter = EnableRayJitter ? frac(bn.b + 0.51248584407 * frame) : 0.0;
 
-        // Avoid RT_GetThickness fwidth kill at low RenderScale — use stable geometric scale
         float NdotV = abs(dot(normal, viewDir));
         float geoThickness = THICKNESS_THRESHOLD / max(NdotV, 0.2);
 
         float3 totalRadiance = 0.0;
         float totalMask = 0.0;
-        float invRays = 1.0 / float(max(1, RayCount));
         float roughness = saturate(SurfaceGlossiness);
+
+        float3 nR = GetLod(sNormal, viewUV + float2(bb::PixelSize.x, 0)).rgb;
+        float3 nD = GetLod(sNormal, viewUV + float2(0, bb::PixelSize.y)).rgb;
+        float geoMask = 1.0 - smoothstep(0.05, max(EDGE_MASK_THRESHOLD, 0.001), length(normal - nR) + length(normal - nD));
 
         [loop]
         for (int s = 0; s < RayCount; s++)
@@ -499,8 +431,6 @@ namespace BaBa_SSR_Lite
             Ray r;
             r.origin = viewPos;
 
-            // Default path matches BaBa_SSR with ENABLE_VNDF=0 (mirror).
-            // Mild VNDF only when glossiness > 0.
             if (roughness > 0.001)
             {
                 float2 Xi = frac(bn.gb + float2(0.1732, 0.419) * float(s) +
@@ -523,94 +453,50 @@ namespace BaBa_SSR_Lite
 
             float stepJitter = EnableRayJitter ? frac(ray_jitter + float(s) * 0.61803398875) : 0.0;
             HitResult hit = RT_TraceRay2D(r, RaySteps, SSR_MAX_DIST, input.pScale, stepJitter, geoThickness);
-            if (!hit.found)
-                continue;
+            float2 sampleUV = 0.0;
+            float mask = 0.0;
+            if (hit.found)
+            {
+                sampleUV = hit.uv;
+                float distFactor = saturate(1.0 - length(hit.viewPos - viewPos) / SSR_DIST_FADE);
+                float2 edgeDist = min(hit.uv, 1.0 - hit.uv);
+                float screenFade = smoothstep(0.0, 0.10, min(edgeDist.x, edgeDist.y));
+                mask = distFactor * SSR_DepthFade(depth, FadeDistance) * screenFade * geoMask;
+            }
+            else if (EnableRayFallback && r.direction.y > 0.0)
+            {
+                mask = SSR_SkyFallback(viewPos, r.direction, depth, viewUV, input.pScale, sampleUV);
+            }
 
-            float3 rawColor = tex2Dlod(sTexColorCopy, float4(hit.uv, 0, 0)).rgb;
-            float3 linearColor = Input2Linear(rawColor);
+            float fresnelFade = max(0.0, dot(-viewDir, r.direction));
+            mask *= fresnelFade * fresnelFade;
 
-            float distFactor = saturate(1.0 - length(hit.viewPos - viewPos) / SSR_DIST_FADE);
-            float depthFade = saturate((FadeDistance - depth) / max(FadeDistance, 0.001));
-            depthFade *= depthFade;
-
-            float2 edgeDist = min(hit.uv, 1.0 - hit.uv);
-            float screenFade = smoothstep(0.0, 0.10, min(edgeDist.x, edgeDist.y));
-
-            float3 nR = SampleSharedGBuffer(viewUV + float2(bb::PixelSize.x, 0)).rgb;
-            float3 nD = SampleSharedGBuffer(viewUV + float2(0, bb::PixelSize.y)).rgb;
-            float geoMask = 1.0 - smoothstep(0.05, max(EDGE_MASK_THRESHOLD, 0.001), length(normal - nR) + length(normal - nD));
-
-            // Must match BaBa_SSR: dot(-viewDir, reflectDir)
-            float fresnelFadeNV = max(0.0, dot(-viewDir, r.direction));
-            float fresnelFade = fresnelFadeNV * fresnelFadeNV;
-
-            float mask = distFactor * depthFade * screenFade * geoMask * fresnelFade * orientationIntensity;
-
-            totalRadiance += linearColor;
+            float3 sampleColor = tex2Dlod(bb::BackBuffer, float4(sampleUV, 0, 0)).rgb;
+#if __RENDERER__ >= 0xa000
+            sampleColor = Input2Linear(sampleColor);
+#endif
+            totalRadiance += sampleColor * mask;
             totalMask += mask;
         }
 
-        outSSR = float4(totalRadiance * invRays, saturate(totalMask * invRays));
-    }
-
-    float4 AtrousFilter(VS_OUTPUT input, sampler sInputTex, float stepWidth)
-    {
-        if (any(input.uv > RenderScale))
-            discard;
-        float4 c_data = GetLod(sInputTex, input.uv);
-        float3 c_val = c_data.rgb;
-        float c_a = c_data.a;
-
-        float4 c_gbuffer = SampleSharedGBuffer(input.uv / max(RenderScale, 1e-6));
-        float3 c_norm = c_gbuffer.rgb;
-        float c_depth = c_gbuffer.a;
-
-        static const float kernel[3] = { 1.0, 2.0 / 3.0, 1.0 / 6.0 };
-        hfloat4 sum = hfloat4(c_val, c_a);
-        hfloat cum_w = 1.0;
-
-        float2 px = bb::PixelSize * stepWidth;
-        float depth_weight_factor = ComputeDepthWeight(c_depth, 0.1);
-
-        [loop]
-        for (int x = -2; x <= 2; x++)
-        {
-            [loop]
-            for (int y = -2; y <= 2; y++)
-            {
-                if (x == 0 && y == 0)
-                    continue;
-                float2 uv_offset = input.uv + float2(x, y) * px;
-                float4 s_data = GetLod(sInputTex, uv_offset);
-                float4 s_gbuffer = SampleSharedGBuffer(uv_offset / max(RenderScale, 1e-6));
-                float3 s_norm = s_gbuffer.rgb;
-                float s_depth = s_gbuffer.a;
-
-                hfloat w_z = exp(-abs(c_depth - s_depth) * depth_weight_factor);
-                hfloat dotN = max(0.0, dot(c_norm, s_norm));
-                hfloat dotN2 = dotN * dotN;
-                hfloat w_n = dotN2 * dotN2;
-
-                hfloat k_w = kernel[abs(x)] * kernel[abs(y)];
-                hfloat weight = w_z * w_n * k_w;
-
-                sum += s_data * weight;
-                cum_w += weight;
-            }
-        }
-        return sum / max(cum_w, 0.0001);
+        float3 radiance = totalRadiance / max(totalMask, 1e-5);
+#if __RENDERER__ < 0xa000
+        radiance = Input2Linear(radiance);
+#endif
+        outSSR = float4(radiance, saturate(totalMask / float(max(1, RayCount))));
     }
 
     //------------|
     // :: TAA  :: |
     //------------|
 
-    float4 ComputeTAA(VS_OUTPUT input, sampler sHistoryParams)
+    float4 ComputeTAA(VS_OUTPUT input, sampler sHistoryParams, sampler sLength, out float historyLength)
     {
+        historyLength = 1.0;
         if (any(input.uv > RenderScale))
             discard;
         float2 viewUV = input.uv / RenderScale;
-        float depth = TAA_GetStableDepth(viewUV, GetDepth(viewUV));
+        float depth = TAA_GetStableDepth(viewUV);
         if (depth >= 0.999)
             return float4(0.0, 0.0, 0.0, 0.0);
 
@@ -626,30 +512,26 @@ namespace BaBa_SSR_Lite
         float2 reprojected_buffer_uv = reprojected_view_uv * RenderScale;
 
         float4 history_ssr = TAA_SampleHistoryCatmullRom(sHistoryParams, reprojected_buffer_uv, float2(BUFFER_WIDTH, BUFFER_HEIGHT));
-        float3 current_compressed = TAA_Compress(current_ssr.rgb);
+        float3 current_compressed = TAA_Compress4(current_ssr).rgb;
         float3 current_ycocg = RGBToYCoCg(current_compressed);
 
-        float3 history_compressed = TAA_Compress(history_ssr.rgb);
+        float3 history_compressed = TAA_Compress4(history_ssr).rgb;
         float3 history_ycocg = RGBToYCoCg(history_compressed);
 
         float raw_confidence = saturate(MV_GetConfidence(viewUV));
         float normal_confidence = TAA_GetNormalHistoryConfidence(
-            viewUV, reprojected_view_uv, depth, raw_confidence);
+            viewUV, reprojected_view_uv, raw_confidence);
         float4 color_min, color_max;
         TAA_ComputeNeighborhoodVariance(sAccum, input.uv, current_ssr, bb::PixelSize, color_min, color_max);
 
-        float relax_amount = 0.15 * normal_confidence;
-        color_min -= relax_amount;
-        color_max += relax_amount;
         float3 clipped_history_ycocg = TAA_ClipToAABB(color_min.rgb, color_max.rgb, history_ycocg);
         float clipped_history_a = clamp(history_ssr.a, color_min.a, color_max.a);
 
         float clamp_distance = length(clipped_history_ycocg - history_ycocg);
         float blend_adapt = saturate(1.0 - clamp_distance * 2.0);
 
-        float frames = max(1.0, (float)MaxFrames);
-        float blendVal = normal_confidence * (frames / (frames + 1.0));
-        float final_feedback = blendVal * lerp(0.8, 1.0, blend_adapt);
+        float previousLength = min(tex2Dlod(sLength, float4(reprojected_buffer_uv, 0, 0)).r, SSR_MAX_HISTORY) * normal_confidence;
+        float final_feedback = previousLength / (previousLength + 1.0) * lerp(0.8, 1.0, blend_adapt);
 
         if (EnableAntiSmear)
         {
@@ -661,121 +543,62 @@ namespace BaBa_SSR_Lite
         if (abs(RenderScale - prevRenderScale) > 0.001)
             final_feedback = 0.0;
 
+        historyLength = 1.0 / (1.0 - final_feedback);
+
         float3 result_ycocg = lerp(current_ycocg, clipped_history_ycocg, final_feedback);
         float3 result_compressed = YCoCgToRGB(result_ycocg);
         float result_alpha = lerp(current_ssr.a, clipped_history_a, final_feedback);
 
-        return float4(TAA_Resolve(result_compressed), result_alpha);
+        return float4(TAA_Resolve4(float4(result_compressed, 0.0)).rgb, result_alpha);
     }
 
-    void PS_Accumulate0(VS_OUTPUT input, out float4 outAccum : SV_Target)
+    void PS_Accumulate0(VS_OUTPUT input, out float4 outAccum : SV_Target0, out float outLength : SV_Target1)
     {
         outAccum = 0.0;
+        outLength = 1.0;
         if (uint(FRAME_COUNT) % 2u != 0u)
             discard;
-        outAccum = ComputeTAA(input, sHistory1);
+        outAccum = ComputeTAA(input, sHistory1, sHistoryLength1, outLength);
     }
 
-    void PS_Accumulate1(VS_OUTPUT input, out float4 outAccum : SV_Target)
+    void PS_Accumulate1(VS_OUTPUT input, out float4 outAccum : SV_Target0, out float outLength : SV_Target1)
     {
         outAccum = 0.0;
+        outLength = 1.0;
         if (uint(FRAME_COUNT) % 2u == 0u)
             discard;
-        outAccum = ComputeTAA(input, sHistory0);
+        outAccum = ComputeTAA(input, sHistory0, sHistoryLength0, outLength);
     }
 
     void PS_Atrous1(VS_OUTPUT input, out float4 outColor : SV_Target)
     {
         if (uint(FRAME_COUNT) % 2u == 0u)
-            outColor = AtrousFilter(input, sHistory0, 1.0);
+            outColor = TAA_AtrousFilter(input.uv, sHistory0, sGBufLow, 1.0, RenderScale);
         else
-            outColor = AtrousFilter(input, sHistory1, 1.0);
+            outColor = TAA_AtrousFilter(input.uv, sHistory1, sGBufLow, 1.0, RenderScale);
     }
 
     void PS_AtrousFinal(VS_OUTPUT input, out float4 outColor : SV_Target)
     {
-        outColor = AtrousFilter(input, sDNA, 3.0);
+        outColor = TAA_AtrousFilter(input.uv, sDNA, sGBufLow, 3.0, RenderScale);
     }
 
-    float4 JointBilateralUpsample(float2 uv, float highDepth, float2 pScale)
+    float4 JointBilateralUpsample(float2 uv, float highDepth)
     {
-        float2 lowResUV = uv * RenderScale;
-#if _BABA_USE_LAUNCHER
-        float3 highNormal = normalize(GetLod(sNormal, uv).rgb);
-#else
-        float3 highNormal = CalculateNormal(uv, pScale);
-#endif
-
-        float4 result = GetLod(sDNB, lowResUV);
-        hfloat4 sumSSR = 0.0;
-        hfloat sumWeight = 0.0;
-
-        float2 texelSize = bb::PixelSize;
-        float2 baseUV = (floor(lowResUV / texelSize) + 0.5) * texelSize;
-        float depth_weight_factor = ComputeDepthWeight(highDepth, 0.1);
-
-        [loop]
-        for (int x = -1; x <= 1; x++)
-        {
-            [loop]
-            for (int y = -1; y <= 1; y++)
-            {
-                float2 sampleUV = baseUV + float2(x, y) * texelSize;
-                float4 ssr = GetLod(sDNB, sampleUV);
-                float4 gbuffer = SampleSharedGBuffer(sampleUV / max(RenderScale, 1e-6));
-
-                float3 lowNormal = gbuffer.rgb;
-                float lowDepth = gbuffer.a;
-
-                hfloat wDepth = exp(-abs(highDepth - lowDepth) * depth_weight_factor);
-                hfloat dotN = max(0.0, dot(highNormal, lowNormal));
-                hfloat dotN2 = dotN * dotN;
-                hfloat dotN4 = dotN2 * dotN2;
-                hfloat dotN8 = dotN4 * dotN4;
-                hfloat wNormal = dotN8 * dotN8;
-                hfloat wSpatial = exp(-0.5 * float(x * x + y * y));
-
-                hfloat weight = wDepth * wNormal * wSpatial;
-                sumSSR += ssr * weight;
-                sumWeight += weight;
-            }
-        }
-
-        if (sumWeight >= 1e-6)
-            result = sumSSR / sumWeight;
-
-        return result;
+        float3 highNormal = NM_SafeNormalize(GetLod(sNormal, uv).rgb);
+        return TAA_UpsampleGBuffer(uv, highDepth, highNormal, RenderScale, sDNB, sGBufLow);
     }
 
     void PS_Output(VS_OUTPUT input, out float4 outColor : SV_Target)
     {
-        float depth = TAA_GetStableDepth(input.uv, GetDepth(input.uv));
-#if _BABA_USE_LAUNCHER
-        depth = BaBa_Launcher_SampleNormalData(input.uv).a;
-#endif
+        float depth = BaBa_Launcher_SampleNormalData(input.uv).a;
         float3 rawScene = GetColor(input.uv).rgb;
         float3 scene = Input2Linear(rawScene);
 
         if (ViewMode != 0)
         {
-            float3 debugColor = 0.0;
-            if (ViewMode == 1)
-            {
-                float4 ssr = JointBilateralUpsample(input.uv, depth, input.pScale);
-                debugColor = Linear2Output(ssr.rgb * ssr.a);
-            }
-            else if (ViewMode == 2)
-            {
-                float2 mv = SampleMotionVectors(input.uv);
-                debugColor = saturate(float3(mv.x, mv.y, 0.0) * 50.0 + 0.5);
-            }
-            else if (ViewMode == 3)
-            {
-                debugColor = (uint(FRAME_COUNT) % 2u == 0u ?
-                    GetLod(sHistory0, input.uv * RenderScale).rgb :
-                    GetLod(sHistory1, input.uv * RenderScale).rgb);
-            }
-            outColor = float4(debugColor, 1.0);
+            float4 ssr = JointBilateralUpsample(input.uv, depth);
+            outColor = float4(Linear2Output(ssr.rgb * ssr.a), 1.0);
             return;
         }
 
@@ -785,17 +608,18 @@ namespace BaBa_SSR_Lite
             return;
         }
 
-        float4 reflectionSample = JointBilateralUpsample(input.uv, depth, input.pScale);
+        float4 reflectionSample = JointBilateralUpsample(input.uv, depth);
         float3 reflectionColor = reflectionSample.rgb;
         float reflectionMask = reflectionSample.a;
 
-        float3 normal = SampleSharedGBuffer(input.uv).rgb;
+        float3 normal = GetLod(sNormal, input.uv).rgb;
 
-        // Color Grading (from BaBa_SSR)
-        float3 tint = Use_Color_Temperature ?
-            KelvinToRGB(Color_Temperature) : SSR_Tint;
-        reflectionColor *= tint;
-        float paper_white_norm = 80.0 / HDR_Peak_Nits;
+        reflectionColor *= SSR_Tint;
+        [branch]
+        if (Color_Temperature != 6500.0)
+            reflectionColor *= KelvinToRGB(Color_Temperature);
+
+        float paper_white_norm = GetPaperWhite();
         float mid_gray = paper_white_norm * 0.18;
 
         reflectionColor = (reflectionColor - mid_gray) * SSR_Contrast + mid_gray;
@@ -814,31 +638,18 @@ namespace BaBa_SSR_Lite
         float splitTintAlpha = max(splitTint.r, max(splitTint.g, splitTint.b));
         reflectionMask *= saturate(splitTintAlpha);
 
-        float sceneLuma = max(GetLuminance(scene), 1e-6);
-        float3 sceneTint = saturate(scene / sceneLuma);
+        float sceneLuma = GetLuminance(scene);
         float highlightProtectionMask = smoothstep(paper_white_norm, paper_white_norm * 4.0, sceneLuma);
         reflectionMask *= saturate(1.0 - (highlightProtectionMask * Preserve_Scene_Highlights));
 
         float3 viewDir = -normalize(UVToViewPos(input.uv, depth, input.pScale));
         float VdotN = saturate(dot(viewDir, normal));
 
-        float3 metalF0 = sceneTint * max(sceneLuma, DIELECTRIC_REFLECTANCE);
-        float3 f0 = lerp(DIELECTRIC_REFLECTANCE.xxx, metalF0, Metallic);
-        float3 F = saturate(RT_F_Schlick(VdotN, f0));
+        float3 F = saturate(RT_F_Schlick(VdotN, SSR_SurfaceF0(rawScene, DIELECTRIC_REFLECTANCE, Metallic)));
 
-        float3 finalColor;
-        if (BlendMode == 0)
-        {
-            float validReflection = reflectionMask * saturate(Intensity);
-            float3 kD = saturate(1.0 - (F * validReflection));
-            float3 specularLight = reflectionColor * F * Intensity * reflectionMask;
-            finalColor = (scene * kD) + specularLight;
-        }
-        else
-        {
-            float blendAmount = saturate(dot(F, float3(0.333, 0.333, 0.334)) * reflectionMask * Intensity);
-            finalColor = bb::Blending::Blend(BlendMode, scene, reflectionColor, blendAmount);
-        }
+        float surface = SSR_IsReflectiveSurface(normal, ReflectionMode, OrientationThreshold) ?
+            SSR_DepthFade(depth, FadeDistance) : 0.0;
+        float3 finalColor = SSR_Composite(BlendMode, scene, reflectionColor, reflectionMask, F, Intensity, surface);
 
         outColor = float4(Linear2Output(finalColor), 1.0);
     }
@@ -853,64 +664,62 @@ namespace BaBa_SSR_Lite
         ui_label = "BaBa: SSR Lite";
         ui_tooltip = "Lightweight screen-space reflections (GI-style pipeline)\n\n"
                      "Requires 'BaBa: Launcher' enabled ABOVE this effect in the list.\n"
-                     "Without it, depth/normals will be invalid and the effect won't work correctly.\n"
-                     "To run standalone instead, set 'BABA_USE_LEGACY_PIPELINE' to 1 in the preprocessor definitions.";
+                     "Without it, depth/normals will be invalid and the effect won't work correctly.";
     >
     {
-        pass CopyColorGenMips
-        {
-            VertexShader = VS_Barbatos_SSR_Lite;
-            PixelShader = PS_CopyColor;
-            RenderTarget = TexColorCopy;
-        }
-        #if !_BABA_USE_LAUNCHER
-        pass Normals
-        {
-            VertexShader = VS_Barbatos_SSR_Lite;
-            PixelShader = PS_GenNormals;
-            RenderTarget = Normal;
-        }
-        #endif
         pass Trace
         {
-            VertexShader = VS_Barbatos_SSR_Lite;
+            VertexCount = 4;
+            PrimitiveTopology = TRIANGLESTRIP;
+            VertexShader = VS_LowRes;
             PixelShader = PS_Trace;
-            RenderTarget = Accum;
+            RenderTarget0 = Accum;
+            RenderTarget1 = GBufLow;
         }
         pass Accumulate0
         {
-            VertexShader = VS_Barbatos_SSR_Lite;
+            VertexCount = 4;
+            PrimitiveTopology = TRIANGLESTRIP;
+            VertexShader = VS_LowResEven;
             PixelShader = PS_Accumulate0;
-            RenderTarget = History0;
+            RenderTarget0 = History0;
+            RenderTarget1 = HistoryLength0;
         }
         pass Accumulate1
         {
-            VertexShader = VS_Barbatos_SSR_Lite;
+            VertexCount = 4;
+            PrimitiveTopology = TRIANGLESTRIP;
+            VertexShader = VS_LowResOdd;
             PixelShader = PS_Accumulate1;
-            RenderTarget = History1;
+            RenderTarget0 = History1;
+            RenderTarget1 = HistoryLength1;
         }
         pass DenoiseStep1
         {
-            VertexShader = VS_Barbatos_SSR_Lite;
+            VertexCount = 4;
+            PrimitiveTopology = TRIANGLESTRIP;
+            VertexShader = VS_LowRes;
             PixelShader = PS_Atrous1;
             RenderTarget = DNA;
         }
         pass DenoiseStep2
         {
-            VertexShader = VS_Barbatos_SSR_Lite;
+            VertexCount = 4;
+            PrimitiveTopology = TRIANGLESTRIP;
+            VertexShader = VS_LowRes;
             PixelShader = PS_AtrousFinal;
             RenderTarget = DNB;
-        }
-        pass Output
-        {
-            VertexShader = VS_Barbatos_SSR_Lite;
-            PixelShader = PS_Output;
         }
         pass SaveScale
         {
             VertexShader = VS_Barbatos_SSR_Lite;
             PixelShader = PS_SaveScale;
             RenderTarget = RS_Prev;
+        }
+        pass Output
+        {
+            VertexShader = VS_Barbatos_SSR_Lite;
+            PixelShader = PS_Output;
         }
     }
 }

@@ -6,9 +6,7 @@
 
 #include "bb_common.fxh"
 
-#include "bb_pipeline.fxh"
-
-#if _BABA_USE_LAUNCHER && !defined(_BABA_LAUNCHER_PROVIDER)
+#if !defined(_BABA_LAUNCHER_PROVIDER)
     #include "bb_launcher_resources.fxh"
 #endif
 
@@ -49,14 +47,22 @@
     #define RESHADE_DEPTH_INPUT_X_PIXEL_OFFSET 0
 #endif
 
-// Depth Functions
 float GetDepth(float2 xy)
 {
     xy = clamp(xy, 0.0, 1.0);
-#if _BABA_USE_LAUNCHER && !defined(_BABA_LAUNCHER_PROVIDER)
+#if !defined(_BABA_LAUNCHER_PROVIDER)
     return tex2Dlod(BaBa_Launcher::sLinearDepth, float4(xy, 0.0, 0.0)).r;
 #else
     return bb::GetLinearizedDepth(xy);
+#endif
+}
+
+float GetDepthPoint(float2 xy)
+{
+#if !defined(_BABA_LAUNCHER_PROVIDER)
+    return tex2Dlod(BaBa_Launcher::sLinearDepthPoint, float4(xy, 0.0, 0.0)).r;
+#else
+    return GetDepth(xy);
 #endif
 }
 
@@ -71,17 +77,6 @@ float LinearizeDepth(float depth)
     return bb::LinearizeDepth(depth);
 }
 
-float GetDepthDerivative(float2 xy)
-{
-    return fwidth(GetDepth(xy));
-}
-
-bool IsSky(float depth)
-{
-    return depth >= 0.9999;
-}
-
-// View Space
 float3 UVToViewPos(float2 uv, float view_z, float2 pScale)
 {
     float2 ndc = uv * 2.0 - 1.0;
@@ -95,13 +90,3 @@ float2 ViewPosToUV(float3 view_pos, float2 pScale)
     return float2(ndc.x, -ndc.y) * 0.5 + 0.5;
 }
 
-float3 GetViewPosForNormal(float2 uv, float2 pScale)
-{
-    return UVToViewPos(uv, GetDepth(uv), pScale);
-}
-
-float2 GetProjectionScale(float fovDegrees)
-{
-    float y = tan(fovDegrees * DEG2RAD * 0.5);
-    return float2(y * bb::AspectRatio, y);
-}

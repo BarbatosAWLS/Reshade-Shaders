@@ -1,7 +1,7 @@
 /*----------------------------------------------|
 | ::              BaBa DTLAA                 :: |
 |-----------------------------------------------|
-| Version: 1.1                                  |
+| Version: 1.1.1                                |
 | Author: Barbatos                              |
 | License: MIT                                  |
 | Description: Directionally Localized AA       |
@@ -12,6 +12,7 @@
 
 #include ".\Includes\bb_reshade.fxh"
 #include ".\Includes\bb_common.fxh"
+#define _BABA_COLOR_CONTROLS 0
 #include ".\Includes\bb_colorspace.fxh"
 #include ".\Includes\bb_mv.fxh"
 #include ".\Includes\bb_taa.fxh"
@@ -28,7 +29,7 @@ uniform float Strength <
 
 uniform bool EnableTemporal <
     ui_label = "Enable Temporal AA";
-    ui_tooltip = "TAA after spatial DLAA. Prefer BaBa_Flow (or other MV) earlier in the preset.";
+    ui_tooltip = "TAA after the spatial pass. Uses the motion vectors of BaBa: Launcher.";
 > = false;
 
 uniform float TemporalStability <
@@ -76,20 +77,25 @@ uniform int ViewMode <
 // :: Textures :: |
 //----------------|
 
-texture TexPreFilter { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA8; };
+#if BUFFER_COLOR_BIT_DEPTH == 8
+    #define DLAAT_COLOR_FORMAT RGBA8
+#else
+    #define DLAAT_COLOR_FORMAT RGBA16F
+#endif
+
+texture TexPreFilter { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = DLAAT_COLOR_FORMAT; };
 sampler sPreFilter { Texture = TexPreFilter; };
 
-texture TexSpatial { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA8; };
+texture TexSpatial { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = DLAAT_COLOR_FORMAT; };
 sampler sSpatial { Texture = TexSpatial; };
 
-texture TexHistory { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA8; };
+texture TexHistory { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = DLAAT_COLOR_FORMAT; };
 sampler sHistory { Texture = TexHistory; };
 
 //----------------|
 // :: Functions ::|
 //----------------|
 
-// Talk §43/§51: green as luminosity for DLAA kernels
 float LI(float3 c)
 {
     return c.g;
@@ -105,7 +111,6 @@ float4 LoadBB(float2 uv, float2 offset_px)
     return tex2Dlod(bb::BackBuffer, float4(uv + offset_px * bb::PixelSize, 0, 0));
 }
 
-// Safe t in (0,1) for luminosity match; 0 = invalid
 float SafeLumaT(float blurred, float fromLum, float toLum)
 {
     float denom = toLum - fromLum;
@@ -115,8 +120,6 @@ float SafeLumaT(float blurred, float fromLum, float toLum)
     return (t > 0.0 && t < 1.0) ? t : 0.0;
 }
 
-// Short edge - talk p43 / TFU2 (5-tap H/V). Shared by PS_Spatial and
-// PS_Resolve's Short Mask debug view.
 void ComputeShortEdgeMasks(float4 Center, float4 Left, float4 Right, float4 Up, float4 Down,
                             out float4 blurredH, out float4 blurredV,
                             out float satAmountH, out float satAmountV)
@@ -135,12 +138,10 @@ void ComputeShortEdgeMasks(float4 Center, float4 Left, float4 Right, float4 Up, 
     float lumHB = max(LI(blurredH.rgb), 1e-4);
     float lumVB = max(LI(blurredV.rgb), 1e-4);
 
-    // Intensity-independent masks; epsilon scaled to edge magnitude domain
     satAmountH = saturate((Lambda * lumH - Epsilon) / lumVB);
     satAmountV = saturate((Lambda * lumV - Epsilon) / lumHB);
 }
 
-// Long edge sparse samples - talk p44 (reuse +-1 short taps + +-3.5/5.5/7.5).
 void ComputeLongEdgeMasks(float2 uv, float4 Left, float4 Right, float4 Up, float4 Down,
                            out float longMaskH, out float longMaskV,
                            out float longEdgeSep, out float longGate,
@@ -184,7 +185,6 @@ float4 PS_PreFilter(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     float4 top    = LoadBB(uv, float2( 0,-1));
     float4 bottom = LoadBB(uv, float2( 0, 1));
 
-    // High-pass + crush (talk slide 22): saturate(abs(x)*a - b)
     float4 edges = 4.0 * abs((left + right + top + bottom) - 4.0 * center);
     float edgesLum = LI(edges.rgb);
     float crushed = saturate(edgesLum * EdgeContrast - Epsilon);
@@ -206,13 +206,11 @@ float4 PS_Spatial(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 
     float4 dlaa = Center;
     dlaa = lerp(dlaa, blurredH, satAmountV);
-    // Second axis at half weight.
     dlaa = lerp(dlaa, blurredV, satAmountH * 0.5);
 
     float longMaskH, longMaskV, longEdgeSep, longGate, lbH, lbV;
     ComputeLongEdgeMasks(uv, Left, Right, Up, Down, longMaskH, longMaskV, longEdgeSep, longGate, lbH, lbV);
 
-    // Only one dominant axis, and only where the mask is actually strong
     [branch]
     if (longGate > 0.0 && max(longMaskH, longMaskV) > 0.15)
     {
@@ -222,7 +220,6 @@ float4 PS_Spatial(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
         float uL = LI(Up.rgb);
         float dL = LI(Down.rgb);
 
-        // Talk §45–47: construct a neighbor color whose luma matches the wide blur
         float4 clrH = Center;
         float tUp = SafeLumaT(lbH, uL, cL);
         float tDn = SafeLumaT(lbH, cL, dL);
@@ -239,7 +236,6 @@ float4 PS_Spatial(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
         else if (tRt > 0.0)
             clrV = lerp(Center, Right, tRt);
 
-        // Prefer the dominant axis only (noise rejection already requires H≠V)
         if (longMaskH > longMaskV)
             dlaa = lerp(dlaa, clrH, longMaskH);
         else
@@ -247,7 +243,6 @@ float4 PS_Spatial(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     }
 
     float3 outRgb = lerp(Center.rgb, dlaa.rgb, Strength);
-    // Always write clean AA; debug overlays are applied in Resolve only.
     return float4(outRgb, 1.0);
 }
 
@@ -255,14 +250,14 @@ float4 PS_Resolve(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
     float3 spatial = tex2Dlod(sSpatial, float4(uv, 0, 0)).rgb;
 
-    // --- Debug views (display only; history still gets clean TexSpatial) ---
-    if (ViewMode == 4) // Edge Alpha (last)
+    //--- Debug views
+    if (ViewMode == 4)
     {
         float a = tex2Dlod(sPreFilter, float4(uv, 0, 0)).a;
         return float4(a.xxx, 1.0);
     }
 
-    if (ViewMode == 1 || ViewMode == 2) // Long / Short Mask overlay
+    if (ViewMode == 1 || ViewMode == 2)
     {
         float4 Center = LoadPF(uv, float2( 0,  0));
         float4 Left   = LoadPF(uv, float2(-1,  0));
@@ -272,14 +267,14 @@ float4 PS_Resolve(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 
         float3 overlay = 0.0;
 
-        if (ViewMode == 2) // Short Mask
+        if (ViewMode == 2)
         {
             float4 blurredH, blurredV;
             float satH, satV;
             ComputeShortEdgeMasks(Center, Left, Right, Up, Down, blurredH, blurredV, satH, satV);
             overlay = float3(satH, satV, max(satH, satV));
         }
-        else // Long Mask
+        else
         {
             float longMaskH, longMaskV, longEdgeSep, longGate, lbH, lbV;
             ComputeLongEdgeMasks(uv, Left, Right, Up, Down, longMaskH, longMaskV, longEdgeSep, longGate, lbH, lbV);
@@ -293,13 +288,7 @@ float4 PS_Resolve(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     if (!EnableTemporal || FRAME_COUNT <= 1)
         return float4(spatial, 1.0);
 
-    // Sky / no usable depth: skip temporal
-#if _BABA_USE_LAUNCHER
-    float depth = TAA_GetStableDepth(uv,
-        tex2Dlod(BaBa_Launcher::sLinearDepth, float4(clamp(uv, 0.0, 1.0), 0.0, 0.0)).r);
-#else
-    float depth = bb::GetLinearizedDepth(uv);
-#endif
+    float depth = TAA_GetStableDepth(uv);
     if (depth >= 0.98)
         return float4(spatial, 1.0);
 
@@ -311,14 +300,14 @@ float4 PS_Resolve(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
         return float4(spatial, 1.0);
 
     float conf = saturate(MV_GetConfidence(uv));
-    conf = TAA_GetNormalHistoryConfidence(uv, histUV, depth, conf);
+    conf = TAA_GetFullResHistoryConfidence(uv, histUV, conf);
     if (conf < 0.05)
         return float4(spatial, 1.0);
 
     float3 history = TAA_SampleHistoryCatmullRom(sHistory, histUV, float2(BUFFER_WIDTH, BUFFER_HEIGHT)).rgb;
 
-    float3 cur_c  = TAA_Compress(spatial);
-    float3 hist_c = TAA_Compress(history);
+    float3 cur_c  = TAA_Compress4(float4(spatial, 1.0)).rgb;
+    float3 hist_c = TAA_Compress4(float4(history, 1.0)).rgb;
     float3 cur_y  = RGBToYCoCg(cur_c);
     float3 hist_y = RGBToYCoCg(hist_c);
 
@@ -336,17 +325,16 @@ float4 PS_Resolve(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 
     float feedback = TemporalStability * lerp(0.55, 0.95, conf) * color_conf;
 
-    if (ViewMode == 3) // Temporal Blend
+    if (ViewMode == 3)
         return float4(feedback.xxx, 1.0);
 
     float3 out_y = lerp(cur_y, clipped, feedback);
-    float3 result = TAA_Resolve(YCoCgToRGB(out_y));
+    float3 result = TAA_Resolve4(float4(YCoCgToRGB(out_y), 1.0)).rgb;
     return float4(result, 1.0);
 }
 
 float4 PS_UpdateHistory(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
-    // Never store debug frames into history — keeps TAA clean when leaving View Mode
     if (ViewMode != 0)
         return tex2Dlod(sSpatial, float4(uv, 0, 0));
 
@@ -359,9 +347,8 @@ float4 PS_UpdateHistory(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Tar
 
 technique BaBa_DTLAA <
     ui_label = "BaBa: DTLAA";
-    ui_tooltip = "Directionally Localized AA (Andreev) + optional TAA. Run BaBa_Flow before this when using temporal.\n\n"
-                 "Also uses depth from 'BaBa: Launcher' if enabled ABOVE this effect (to skip temporal AA on sky).\n"
-                 "Without it, sky handling may be inaccurate. To run standalone instead, set 'BABA_USE_LEGACY_PIPELINE' to 1 in the preprocessor definitions.";
+    ui_tooltip = "Directionally Localized AA (Andreev) + optional TAA.\n\n"
+                 "The TAA requires 'BaBa: Launcher' enabled ABOVE this effect in the list.";
 >
 {
     pass PreFilter

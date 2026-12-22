@@ -9,6 +9,7 @@
 '-------------------------------------------------*/
 #include ".\Includes\bb_reshade.fxh"
 #include ".\Includes\bb_common.fxh"
+#define _BABA_COLOR_CONTROLS 1
 #include ".\Includes\bb_colorspace.fxh"
 
 /*-------------------.
@@ -109,14 +110,12 @@ namespace BaBa_VividTone
         Texture = PREV_LUM;
     };
 
-    // Limits
-    static const float MinHDR = 1.0; // Neutral Gamma
-    static const float MaxHDR = 4.0; // Strong Gamma
-    static const float MinExp = 0.0; // Neutral Exposure
-    static const float MaxExp = 3.0; // Strong Exposure
+    static const float MinHDR = 1.0;
+    static const float MaxHDR = 4.0;
+    static const float MinExp = 0.0;
+    static const float MaxExp = 3.0;
     static const float MaxContrast = 2.0;
     
-    // Internal Settings
     static const float SceneBrightThreshold = 0.5;
     static const float SceneDarkThreshold = 0.15;
     static const float MinLuminance = 0.01;
@@ -181,7 +180,6 @@ namespace BaBa_VividTone
         brightColor = lerp(brightColor, pow(abs(brightColor / midGray), 1.0 + realContrast * brightSceneFactor) * midGray, 0.5);
         color = lerp(darkColor, brightColor, brightSceneFactor);
     
-        // Luminance mapping
         float adaptedLum = clamp(sceneLum, MinLuminance, MaxLuminance);
         float key = TargetBrightness / max(adaptedLum, 0.001);
         key = lerp(key * 1.5, key * 0.8, brightSceneFactor);
@@ -253,17 +251,14 @@ namespace BaBa_VividTone
     {
         float3 originalColor = GetColor(uv).rgb;
         
-        // Map HDR Power
         float realHDR = lerp(MinHDR, MaxHDR, HDRStrength);
         float3 color = pow(abs(originalColor), realHDR);
         float sceneLum = tex2Dfetch(sLUM, int2(0, 0)).r;
         float brightSceneFactor = smoothstep(SceneDarkThreshold, SceneBrightThreshold, sceneLum);
         
-        // Map Exposure 
         float realExposureVal = lerp(MinExp, MaxExp, ExposureStrength);
         float exposure = pow(2.0, realExposureVal);
         
-        // ToneMapping
         color = AdaptiveToneMapping(color, sceneLum, exposure, ContrastStrength, ShadowLiftStrength, brightSceneFactor);
         color = MultipleExposuresHDR(color, sceneLum, brightSceneFactor);
         

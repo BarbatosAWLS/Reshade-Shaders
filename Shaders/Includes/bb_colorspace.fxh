@@ -8,11 +8,22 @@
 #define BUFFER_COLOR_SPACE 0
 #endif
 
+#ifndef _BABA_COLOR_CONTROLS
+    #ifdef _BABA_LAUNCHER_PROVIDER
+        #define _BABA_COLOR_CONTROLS 1
+    #else
+        #define _BABA_COLOR_CONTROLS 2
+    #endif
+#endif
+
 //----------|
 // :: UI :: |
 //----------|
 
 uniform int HDR_Input_Format <
+#if _BABA_COLOR_CONTROLS < 1
+    hidden = true;
+#endif
     ui_category_closed = true;
     ui_category = "HDR";
     ui_label = "Input Format";
@@ -25,6 +36,9 @@ uniform int HDR_Input_Format <
 > = 0;
 
 uniform float HDR_Peak_Nits <
+#if _BABA_COLOR_CONTROLS < 2
+    hidden = true;
+#endif
     ui_category_closed = true;
     ui_category = "HDR";
     ui_label = "HDR Peak Brightness (Nits)";
@@ -34,13 +48,19 @@ uniform float HDR_Peak_Nits <
 > = 1000.0;
 
 uniform bool SDR_Enable_ITM <
+#if _BABA_COLOR_CONTROLS < 2
+    hidden = true;
+#endif
     ui_category_closed = true;
     ui_category = "HDR";
     ui_label = "Enable SDR Inverse Tonemapping";
-    ui_tooltip = "Expands SDR brightness to HDR range using Inverse Reinhard. Disabled by default as it introduces nonlinear distortion during blending.";
+    ui_tooltip = "Lets light added to SDR images fade into white instead of clipping. SDR only.";
 > = true;
 
 uniform bool SDR_ITM_Hue_Preserving <
+#if _BABA_COLOR_CONTROLS < 2
+    hidden = true;
+#endif
     ui_category_closed = true;
     ui_category = "HDR";
     ui_label = "SDR ITM Hue Preserving";
@@ -55,6 +75,9 @@ uniform bool SDR_ITM_Hue_Preserving <
 static const float3 LUMA_709 = float3(0.2126, 0.7152, 0.0722);
 static const float3 LUMA_2020 = float3(0.2627, 0.6780, 0.0593);
 
+static const float HDR_PAPER_WHITE_NITS = 203.0;
+static const float SDR_ITM_WHITE = 10.0;
+
 static const float PQ_M1 = 0.1593017578125;
 static const float PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375;
@@ -63,18 +86,14 @@ static const float PQ_C3 = 18.6875;
 
 int GetHDRMode()
 {
-    if (HDR_Input_Format != 0)
-        return HDR_Input_Format;
-
-#if BUFFER_COLOR_SPACE == 1
-    return 1;
-#elif BUFFER_COLOR_SPACE == 2
-    return 2;
+#if BUFFER_COLOR_SPACE == 2
+    int fallback = 2;
 #elif BUFFER_COLOR_SPACE == 3
-    return 3;
+    int fallback = 3;
 #else
-    return 1;
+    int fallback = 1;
 #endif
+    return (HDR_Input_Format != 0) ? HDR_Input_Format : fallback;
 }
 
 float3 PQ2Linear(float3 color)
@@ -93,6 +112,17 @@ float3 Linear2PQ(float3 linearColor)
     return pow(num / den, PQ_M2);
 }
 
+float3 SDR_ITM_Expand(float3 x)
+{
+    float3 b = 1.0 - x;
+    return 2.0 * x / (b + sqrt(b * b + 4.0 * x / (SDR_ITM_WHITE * SDR_ITM_WHITE)));
+}
+
+float3 SDR_ITM_Compress(float3 x)
+{
+    return x * (1.0 + x / (SDR_ITM_WHITE * SDR_ITM_WHITE)) / (1.0 + x);
+}
+
 float3 sRGB2Linear(float3 x)
 {
     float3 linear_srgb = (x < 0.04045) ? (x / 12.92) : pow(abs((x + 0.055) / 1.055), 2.4);
@@ -104,14 +134,11 @@ float3 sRGB2Linear(float3 x)
     if (SDR_ITM_Hue_Preserving)
     {
         float luma = dot(linear_srgb, LUMA_709);
-        float safe_luma = min(luma, 0.99); 
-        float expanded_luma = safe_luma / max(1.0 - safe_luma, 0.001);
-        expanded_rgb = linear_srgb * (expanded_luma / max(luma, 1e-5));
+        expanded_rgb = linear_srgb * (SDR_ITM_Expand(luma.xxx).x / max(luma, 1e-5));
     }
     else
     {
-        float3 safe_rgb = min(linear_srgb, 0.99);
-        expanded_rgb = (safe_rgb / max(1.0 - safe_rgb, 0.001));
+        expanded_rgb = SDR_ITM_Expand(linear_srgb);
     }
     return expanded_rgb;
 }
@@ -125,15 +152,14 @@ float3 Linear2sRGB(float3 x)
         if (SDR_ITM_Hue_Preserving)
         {
             float luma = dot(x, LUMA_709);
-            float compressed_luma = luma / (1.0 + luma);
-            x = x * (compressed_luma / max(luma, 1e-5));
+            x = x * (SDR_ITM_Compress(luma.xxx).x / max(luma, 1e-5));
         }
         else
         {
-            x = x / (1.0 + x);
+            x = SDR_ITM_Compress(x);
         }
     }
-    
+
     return (x < 0.0031308) ? (12.92 * x) : (1.055 * pow(abs(x), 1.0 / 2.4) - 0.055);
 }
 
@@ -151,11 +177,14 @@ float3 Input2Linear(float3 color)
         return sRGB2Linear(color);
 }
 
+float GetPaperWhite()
+{
+    int mode = GetHDRMode();
+    return (mode == 2 || mode == 3) ? HDR_PAPER_WHITE_NITS / HDR_Peak_Nits : 1.0;
+}
+
 float3 GetStrictLinearAlbedo(float3 color)
 {
-    // Single exit: GetHDRMode() is a runtime value, and returning early from a
-    // branch on it makes ReShade lower this into a return slot that the D3D
-    // compiler then reports as potentially uninitialized (X4000).
     float3 srgbColor = max(color, 0.0);
     float3 result = (srgbColor < 0.04045) ? (srgbColor / 12.92) : pow(abs((srgbColor + 0.055) / 1.055), 2.4);
 
@@ -179,14 +208,31 @@ float3 Linear2Output(float3 color)
         return Linear2sRGB(color);
 }
 
-float GetLuminance(float3 color)
+float3 ApplyOcclusion(float3 color, float ao, float3 tint)
 {
     int mode = GetHDRMode();
-    float3 lumaCoeff = (mode == 2 || mode == 3) ? LUMA_2020 : LUMA_709;
+    float3 tintLinear = (tint < 0.04045) ? (tint / 12.92) : pow(abs((tint + 0.055) / 1.055), 2.4);
+    float3 visibility = lerp(tintLinear, 1.0, ao);
+    float3 result = color * visibility;
+
+    if (mode == 1)
+    {
+        float3 lit = GetStrictLinearAlbedo(color) * visibility;
+        result = (lit < 0.0031308) ? (12.92 * lit) : (1.055 * pow(abs(lit), 1.0 / 2.4) - 0.055);
+    }
+    else if (mode == 3)
+    {
+        result = Linear2PQ(PQ2Linear(color) * visibility);
+    }
+    return result;
+}
+
+float GetLuminance(float3 color)
+{
+    float3 lumaCoeff = (GetHDRMode() == 3) ? LUMA_2020 : LUMA_709;
     return dot(color, lumaCoeff);
 }
 
-// Fixed BT.601 (SDTV) weights, paired with RGBToYCbCr/YCbCrToRGB below.
 float GetLuma(float3 rgb)
 {
     return dot(rgb, float3(0.299, 0.587, 0.114));
@@ -227,8 +273,6 @@ float3 KelvinToRGB(float k)
     }
     else
     {
-        // This branch only runs for k > 66, so k - 60 is always positive, but the
-        // compiler cannot prove it and warns about pow() on a negative base (X3571).
         float kb = max(k - 60.0, 1e-4);
         color.r = 329.698727446 * pow(kb, -0.1332047592);
         color.g = 288.1221695283 * pow(kb, -0.0755148492);
@@ -238,13 +282,6 @@ float3 KelvinToRGB(float k)
     return saturate(color / 255.0);
 }
     
-float3 HSVToRGB(float3 c)
-{
-    const float4 K = float4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
-    float3 p = abs(frac(c.xxx + K.xyz) * 6.0 - K.www);
-    return c.z * lerp(K.xxx, saturate(p - K.xxx), c.y);
-}
-
 float3 RGBToYCoCg(float3 c)
 {
     return float3(
@@ -304,7 +341,10 @@ uniform int variable \
            "Hue\0" \
            "  Saturation\0" \
            "  Color\0" \
-           "  Luminosity\0"; \
+           "  Luminosity\0" \
+           "Mirror\0" \
+           "Wet Surface\0" \
+           "Additive Reflection\0"; \
     ui_label = name_label; \
     ui_tooltip = description; \
     ui_type = "combo"; \

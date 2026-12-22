@@ -1,13 +1,14 @@
 /*----------------------------------------------|
 | ::                B-Deband                 :: |
 |-----------------------------------------------|
-| Version: 1.0                                  |
+| Version: 1.0.1                                |
 | Author: Barbatos                              |
 | License: MIT                                  |
 '----------------------------------------------*/
 
 #include ".\Includes\bb_reshade.fxh"
 #include ".\Includes\bb_common.fxh"
+#define _BABA_COLOR_CONTROLS 1
 #include ".\Includes\bb_colorspace.fxh"
 #include ".\Includes\bb_noise.fxh"
 
@@ -46,7 +47,6 @@ uniform int Iterations <
     ui_max = 3;
 > = 1;
 
-// 0, 120 and 240 degrees in radians.
 static const float ANGLE_OFFSETS[3] = { 0.0, 2.09439510239, 4.18879020478 };
 
 //----------------|
@@ -76,7 +76,6 @@ float4 MainPS(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     for (int i = 0; i < Iterations; i++)
     {
         float2 dir = GetDirection(base_angle, i);
-        // 0.618034 = golden ratio conjugate.
         float radius_scale = 1.0 + (float(i) * 0.618034);
         float2 offset = dir * (Radius * radius_scale * bb::PixelSize);
 
@@ -98,11 +97,10 @@ float4 MainPS(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     
     result = lerp(color, result, Strength);
 
-    // Centered to [-0.5, 0.5) to dither the quantization steps left by the loop above.
     float dither = N_GetSpatialNoise(pos.xy) - 0.5;
     result += dither * Threshold * 0.3;
         
-    return float4(saturate(result), 1.0);
+    return float4((GetHDRMode() == 2) ? result : saturate(result), 1.0);
 }
 
 technique BaBa_Deband

@@ -34,39 +34,34 @@
 */
 
 #include ".\Includes\bb_reshade.fxh"
+#define _BABA_COLOR_CONTROLS 1
 #include ".\Includes\bb_colorspace.fxh"
 
-// Kernel configuration
-static const int K = 2; // radius of 5x5 kernel
-static const int SIZE = 5; // 2*K + 1
+static const int K = 2;
+static const int SIZE = 5;
 #define INDEX(x,y) ((y)*SIZE + (x))
 
-// Sharpening parameters
 static const float SharpStrengthMin = 0.0;
 static const float SharpLimitMin = 0.3;
 static const float SharpLimitScale = 0.0;
 static const float HDRCompressionFactor = 1.0;
-static const float kDetectRatio = 1.5; // ratio threshold
-static const float kDetectThres = 0.01; // minimum edge strength
+static const float kDetectRatio = 1.5;
+static const float kDetectThres = 0.01;
 
-// NV12 support flag
-#ifndef NIS_NV12_SUPPORT
-#define NIS_NV12_SUPPORT 0
+#ifndef _BABA_NIS_NV12_SUPPORT
+#define _BABA_NIS_NV12_SUPPORT 0
 #endif
 
-#ifndef HDR_BETA
-#define HDR_BETA 0
+#ifndef _BABA_NIS_HDR_BETA
+#define _BABA_NIS_HDR_BETA 0
 #endif
 
-// Filters
 #define kEps 1e-4f
 
-// Edge
 #define kMinContrastRatio 2.0f
 #define kRatioNorm 0.1f
 #define kContrastBoost 0.5f
 
-// Adaptative Sharpness
 #define kSharpStartY 0.5f
 #define kSharpScaleY 1.0f
 
@@ -96,7 +91,6 @@ namespace BaBa_NVSharpen
 // :: Functions ::|
 //----------------|
 
-    // YUV -> RGB conversion (NV12 support)
     float3 YUVtoRGB(float3 yuv)
     {
         float y = yuv.x - 16.0f / 255.0f;
@@ -134,7 +128,6 @@ namespace BaBa_NVSharpen
         return y_usm;
     }
 
-    // Direcional USM 
     float4 GetDirUSM(float p[SIZE * SIZE])
     {
         float yC = p[INDEX(2, 2)];
@@ -145,7 +138,6 @@ namespace BaBa_NVSharpen
     
         float interp0Deg[5], interp90Deg[5], interp45Deg[5], interp135Deg[5];
     
-         // 0° 
         interp0Deg[0] = p[INDEX(0, 2)];
         interp0Deg[1] = p[INDEX(1, 2)];
         interp0Deg[2] = p[INDEX(2, 2)];
@@ -153,7 +145,6 @@ namespace BaBa_NVSharpen
         interp0Deg[4] = p[INDEX(4, 2)];
         usm.x = EvalUSM(interp0Deg, sharpStrength, sharpLimit);
 
-        // 90° 
         interp90Deg[0] = p[INDEX(2, 0)];
         interp90Deg[1] = p[INDEX(2, 1)];
         interp90Deg[2] = p[INDEX(2, 2)];
@@ -161,7 +152,6 @@ namespace BaBa_NVSharpen
         interp90Deg[4] = p[INDEX(2, 4)];
         usm.y = EvalUSM(interp90Deg, sharpStrength, sharpLimit);
 
-        // 45° 
         interp45Deg[0] = p[INDEX(1, 1)];
         interp45Deg[1] = lerp(p[INDEX(2, 1)], p[INDEX(1, 2)], 0.5);
         interp45Deg[2] = p[INDEX(2, 2)];
@@ -169,7 +159,6 @@ namespace BaBa_NVSharpen
         interp45Deg[4] = p[INDEX(3, 3)];
         usm.z = EvalUSM(interp45Deg, sharpStrength, sharpLimit);
 
-         // 135° 
         interp135Deg[0] = p[INDEX(3, 1)];
         interp135Deg[1] = lerp(p[INDEX(3, 2)], p[INDEX(2, 1)], 0.5);
         interp135Deg[2] = p[INDEX(2, 2)];
@@ -224,8 +213,7 @@ namespace BaBa_NVSharpen
         [unroll]
             for (int x = -K; x <= K; ++x)
             {
-#if NIS_NV12_SUPPORT
-            // NV12 path: sample YUV and convert
+#if _BABA_NIS_NV12_SUPPORT
             float2 coord = tex + float2(x, y) * bb::PixelSize.xy;
             float yv = tex2D(bb::BackBuffer, coord).r;
             float2 uv = tex2D(bb::BackBuffer, coord).gb;
@@ -244,7 +232,7 @@ namespace BaBa_NVSharpen
         float usmY = dot(usm, w);
 
         float4 orig = tex2D(sColor, tex);
-        if (HDR_BETA)
+        if (_BABA_NIS_HDR_BETA)
         {
             float3 centerRGB = tex2D(bb::BackBuffer, tex).rgb;
             float oldY = GetLuminance(centerRGB);

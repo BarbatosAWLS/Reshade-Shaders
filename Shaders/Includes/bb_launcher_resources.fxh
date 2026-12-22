@@ -4,20 +4,13 @@
 
 #pragma once
 
-#include "bb_pipeline.fxh"
-
-// ReShade shares resources that use the same unique name, so the Launcher can
-// produce these once and dependent effects can sample them.
-#if _BABA_USE_LAUNCHER
 namespace BaBa_Launcher
 {
     texture2D LinearDepth
     {
         Width = BUFFER_WIDTH;
         Height = BUFFER_HEIGHT;
-        // R16F quantizes distant geometry into visible stripes in the normal.
         Format = R32F;
-        MipLevels = 6;
     };
     sampler2D sLinearDepth
     {
@@ -29,31 +22,9 @@ namespace BaBa_Launcher
         AddressV = CLAMP;
     };
 
-    texture2D ViewDepth
+    sampler2D sLinearDepthPoint
     {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = R32F;
-    };
-    sampler2D sViewDepth
-    {
-        Texture = ViewDepth;
-        MagFilter = LINEAR;
-        MinFilter = LINEAR;
-        MipFilter = POINT;
-        AddressU = CLAMP;
-        AddressV = CLAMP;
-    };
-
-    texture2D NormalRaw
-    {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = RGBA16F;
-    };
-    sampler2D sNormalRaw
-    {
-        Texture = NormalRaw;
+        Texture = LinearDepth;
         MagFilter = POINT;
         MinFilter = POINT;
         MipFilter = POINT;
@@ -61,46 +32,15 @@ namespace BaBa_Launcher
         AddressV = CLAMP;
     };
 
-    // Ping-pong pair for the multi-pass (a-trous) normal filter.
-    texture2D NormalSmoothH
+    texture2D NormalGeometric
     {
         Width = BUFFER_WIDTH;
         Height = BUFFER_HEIGHT;
         Format = RGBA16F;
     };
-    sampler2D sNormalSmoothH
-    {
-        Texture = NormalSmoothH;
-        MagFilter = POINT;
-        MinFilter = POINT;
-        MipFilter = POINT;
-        AddressU = CLAMP;
-        AddressV = CLAMP;
-    };
-
-    texture2D NormalSmoothV
-    {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = RGBA16F;
-    };
-    sampler2D sNormalSmoothV
-    {
-        Texture = NormalSmoothV;
-        MagFilter = POINT;
-        MinFilter = POINT;
-        MipFilter = POINT;
-        AddressU = CLAMP;
-        AddressV = CLAMP;
-    };
-
-    // Geometric (un-bumped) counterpart of NormalMap. Effects with their own
-    // screen-space texture detail (BaBa: SSR, "Micro-Surface Details") must read
-    // this instead, so the same Scharr signal is not applied twice. Aliases the
-    // NormalSmoothV scratch buffer and is published before temporal stabilization.
     sampler2D sNormalGeometric
     {
-        Texture = NormalSmoothV;
+        Texture = NormalGeometric;
         MagFilter = LINEAR;
         MinFilter = LINEAR;
         MipFilter = POINT;
@@ -108,13 +48,25 @@ namespace BaBa_Launcher
         AddressV = CLAMP;
     };
 
-    // NormalMap stores xyz in rgb and linear depth in alpha.
+    texture2D NormalTextured
+    {
+        Width = 1;
+        Height = 1;
+        Format = R8;
+    };
+    sampler2D sNormalTextured
+    {
+        Texture = NormalTextured;
+        MagFilter = POINT;
+        MinFilter = POINT;
+        MipFilter = POINT;
+    };
+
     texture2D NormalMap
     {
         Width = BUFFER_WIDTH;
         Height = BUFFER_HEIGHT;
         Format = RGBA16F;
-        MipLevels = 6;
     };
     sampler2D sNormalMap
     {
@@ -126,30 +78,10 @@ namespace BaBa_Launcher
         AddressV = CLAMP;
     };
 
-    // Compatibility output for AO shaders that use two-channel encoded normals.
-    texture2D NormalEncoded
-    {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = RGBA16F;
-        MipLevels = 6;
-    };
-    sampler2D sNormalEncoded
-    {
-        Texture = NormalEncoded;
-        MagFilter = LINEAR;
-        MinFilter = LINEAR;
-        MipFilter = LINEAR;
-        AddressU = CLAMP;
-        AddressV = CLAMP;
-    };
-
-    // Temporal normal history: stabilized view-space normal in RGB, normalized
-    // linear depth in A.
     texture2D NormalHistory0
     {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
+        Width = (BUFFER_WIDTH + 1) / 2;
+        Height = (BUFFER_HEIGHT + 1) / 2;
         Format = RGBA16F;
     };
     sampler2D sNormalHistory0
@@ -164,8 +96,8 @@ namespace BaBa_Launcher
 
     texture2D NormalHistory1
     {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
+        Width = (BUFFER_WIDTH + 1) / 2;
+        Height = (BUFFER_HEIGHT + 1) / 2;
         Format = RGBA16F;
     };
     sampler2D sNormalHistory1
@@ -211,10 +143,27 @@ namespace BaBa_Launcher
     };
 }
 
+float4 BaBa_Launcher_FetchNormalHistory(sampler2D sHistory, float2 uv)
+{
+    float2 size = float2((BUFFER_WIDTH + 1) / 2, (BUFFER_HEIGHT + 1) / 2);
+    return tex2Dlod(sHistory, float4((uv * float2(BUFFER_WIDTH, BUFFER_HEIGHT) + 0.5) * 0.5 / size, 0.0, 0.0));
+}
+
 float4 BaBa_Launcher_SampleNormalData(float2 uv)
 {
     return tex2Dlod(BaBa_Launcher::sNormalMap,
         float4(clamp(uv, 0.0, 1.0), 0.0, 0.0));
 }
 
-#endif
+float4 BaBa_Launcher_SampleGeometricNormal(float2 uv)
+{
+    float4 at = float4(clamp(uv, 0.0, 1.0), 0.0, 0.0);
+    float4 data;
+    [branch]
+    if (tex2Dfetch(BaBa_Launcher::sNormalTextured, int2(0, 0), 0).r > 0.5)
+        data = tex2Dlod(BaBa_Launcher::sNormalGeometric, at);
+    else
+        data = tex2Dlod(BaBa_Launcher::sNormalMap, at);
+    return data;
+}
+

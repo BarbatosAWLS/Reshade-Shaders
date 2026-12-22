@@ -1,590 +1,505 @@
 /*----------------------------------------------|
 | ::                NeoSSAO                  :: |
 |-----------------------------------------------|
-| Version: 2.2                                  |
+| Version: 3.0.0                                |
 | Author: Barbatos                              |
 | License: MIT                                  |
+|                                               |
+| Credits:                                      |
+| GT-VBAO by Mirko Salm (TinyTexel)             |
+|   shadertoy.com/view/XXGSDd, wc2SzR           |
+|   License: CC0 1.0 or MIT                     |
+| Visibility Bitmask by Therrien et al. (2023)  |
+|   arxiv.org/abs/2301.11376                    |
 |----------------------------------------------*/
 
 #include ".\Includes\bb_reshade.fxh"
-#include ".\Includes\bb_ui.fxh"
-#define _BABA_USE_HALF 1
 #include ".\Includes\bb_common.fxh"
+#define _BABA_COLOR_CONTROLS 1
+#include ".\Includes\bb_colorspace.fxh"
 #include ".\Includes\bb_depth.fxh"
 #include ".\Includes\bb_normal.fxh"
 #include ".\Includes\bb_mv.fxh"
 #include ".\Includes\bb_taa.fxh"
+#include ".\Includes\bb_noise.fxh"
+#include ".\Includes\bb_vertex.fxh"
 
 //----------|
 // :: UI :: |
 //----------|
 
 uniform float Intensity <
-    ui_type = "drag";
-    ui_category = "Basic Settings";
+    ui_category = "Ambient Occlusion";
     ui_label = "Intensity";
-    ui_min = 0.0; ui_max = 5.0; ui_step = 0.01;
-> = 1.0;
-
-uniform float Thickness <
+    ui_tooltip = "Strength of the shadows. 1 = physically measured.";
     ui_type = "drag";
-    ui_category = "Basic Settings";
-    ui_label = "Thickness";
-    ui_tooltip = "Assumed thickness of objects. Allows light to pass behind thin surfaces.";
-    ui_min = 0.1; ui_max = 5.0;
-    ui_step = 0.01;
-> = 0.5;
+    ui_min = 0.0; ui_max = 5.0; ui_step = 0.01;
+> = 1.5;
 
 uniform float AORadius <
-    ui_type = "drag";
-    ui_category = "Basic Settings";
+    ui_category = "Ambient Occlusion";
     ui_label = "Radius";
-    ui_min = 0.0; ui_max = 4.0; ui_step = 0.01;
-> = 1.0;
+    ui_tooltip = "How far objects cast occlusion.";
+    ui_type = "drag";
+    ui_min = 0.1; ui_max = 50.0; ui_step = 0.01;
+> = 10.0;
+
+uniform float Thickness <
+    ui_category = "Ambient Occlusion";
+    ui_label = "Thickness";
+    ui_tooltip = "Assumed thickness of objects.\nLower lets light pass behind thin things.";
+    ui_type = "drag";
+    ui_min = 0.1; ui_max = 10.0; ui_step = 0.01;
+> = 2.0;
+
+uniform float3 OcclusionColor <
+    ui_category = "Ambient Occlusion";
+    ui_label = "Occlusion Color";
+    ui_tooltip = "Color of the occluded areas.";
+    ui_type = "color";
+> = float3(0.0, 0.0, 0.0);
+
+uniform int QualityLevel <
+    ui_category = "Ambient Occlusion";
+    ui_label = "Quality";
+    ui_tooltip = "Higher = less noise, but costs more.\nUltra also catches thinner objects, so it looks darker.";
+    ui_type = "combo";
+    ui_items = "Low (1 direction, 8 steps)\0Medium (2 directions, 8 steps)\0High (4 directions, 8 steps)\0Ultra (4 directions, 16 steps)\0";
+> = 1;
 
 uniform float RenderScale <
+    ui_category = "Ambient Occlusion";
+    ui_label = "Resolution";
+    ui_tooltip = "Internal resolution of the occlusion. Lower = faster.";
     ui_type = "drag";
-    ui_category = "Performance";
-    ui_label = "Render Resolution";
-    ui_min = 0.1;
-    ui_max = 1.0; ui_step = 0.01;
-> = 1.0;
-
-uniform int RaySteps <
-    ui_type = "slider";
-    ui_category = "Performance";
-    ui_label = "Ray Steps";
-    ui_min = 3;
-    ui_max = 32;
-> = 8;
-
-uniform int SampleCount <
-    ui_type = "slider";
-    ui_category = "Performance";
-    ui_label = "Slice Count";
-    ui_min = 1;
-    ui_max = 16;
-> = 4;
-
-uniform float FadeStart <
-    ui_type = "slider";
-    ui_category = "Fade Settings";
-    ui_label = "Fade Start";
-    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
-> = 0.0;
-
-uniform float FadeEnd <
-    ui_type = "slider";
-    ui_category = "Fade Settings";
-    ui_label = "Fade End";
-    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
+    ui_min = 0.25; ui_max = 1.0; ui_step = 0.05;
 > = 0.5;
 
-uniform float BlurSharpness <
+uniform float FadeDistance <
+    ui_category = "Ambient Occlusion";
+    ui_label = "Fade Distance";
+    ui_tooltip = "Distance where the occlusion is gone.\nLower it if fog in the distance gets dark.";
     ui_type = "drag";
-    ui_category = "Denoising";
-    ui_label = "Blur Sharpness";
-    ui_tooltip = "Higher values preserve more edges but reduce blur strength.";
-    ui_min = 0.0; ui_max = 5.0; ui_step = 0.1;
+    ui_min = 0.01; ui_max = 1.0; ui_step = 0.01;
 > = 1.0;
-
-uniform bool EnableTAA <
-    ui_category = "Temporal Anti-Aliasing";
-    ui_label = "Enable TAA";
-    ui_tooltip = "Enables temporal accumulation to reduce noise and flickering.";
-> = false;
-
-uniform float TemporalStability <
-    ui_type = "drag";
-    ui_category = "Temporal Anti-Aliasing";
-    ui_label = "Temporal Stability";
-    ui_min = 0.0; ui_max = 0.99; ui_step = 0.01;
-    ui_tooltip = "Higher values = smoother but more ghosting. Lower values = faster reaction but more noise.";
-> = 0.85;
-
-uniform bool EnableDepthMultiplier <
-    ui_type = "checkbox";
-    ui_category = "Depth & Normals";
-    ui_label = "Enable Depth Multiplier";
-> = false;
-
-uniform float DepthMultiplier <
-    ui_type = "drag";
-    ui_category = "Depth & Normals";
-    ui_label = "Depth Multiplier";
-    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
-> = 1.0;
-
-uniform float DepthThreshold <
-    ui_type = "slider";
-    ui_category = "Depth & Normals";
-    ui_label = "Sky Threshold";
-    ui_min = 0.0; ui_max = 1.0; ui_step = 0.001;
-> = 0.999;
 
 uniform float FOV <
-    ui_type = "slider";
-    ui_category = "Depth & Normals";
-    ui_label = "Field of View (Vertical)";
-    ui_min = 1.0; ui_max = 120.0;
-> = 75.0;
+    ui_category = "Ambient Occlusion";
+    ui_label = "Game FOV";
+    ui_tooltip = "Must match the vertical FOV of the game.";
+    ui_type = "drag";
+    ui_min = 15.0; ui_max = 120.0; ui_step = 0.1;
+> = 60.0;
 
-uniform float4 OcclusionColor <
-    ui_type = "color";
-    ui_category = "Debug & Style";
-    ui_label = "Occlusion Color";
-> = float4(0.0, 0.0, 0.0, 1.0);
+uniform bool EnableTAA <
+    ui_category = "Ambient Occlusion";
+    ui_label = "Temporal Denoiser";
+    ui_tooltip = "Cleans the noise with previous frames.";
+> = true;
 
 uniform int ViewMode <
+    ui_category = "Advanced";
+    ui_category_closed = true;
+    ui_label = "Debug View";
+    ui_tooltip = "Shows an internal pass instead of the final image.";
     ui_type = "combo";
-    ui_category = "Debug & Style";
-    ui_label = "View Mode";
-    ui_items = "None\0AO Only\0Depth\0";
+    ui_items = "Off\0AO Only\0";
 > = 0;
-
-// Defines
-#define SECTOR_COUNT 32
-#define HALF_PI 1.57079632679
-static const int BlurRadius = 2;
 
 namespace NeoSSAO
 {
-#if _BABA_USE_LAUNCHER
+    static const float HALF_PI_F = 1.5707963267948966;
+    static const float MAX_MARCH_PX = 512.0;
+    static const float MAX_HISTORY_FRAMES = 32.0;
+    static const float SKY_DEPTH = 0.999;
+#if __RENDERER__ >= 0xa000
+    #define _BABA_NEOSSAO_BITMASK 1
+    static const float SECTOR_COUNT = 32.0;
+#else
+    #define _BABA_NEOSSAO_BITMASK 0
+    static const float SECTOR_COUNT = 16.0;
+    static const float4 SECTORS = float4(0.0, 1.0, 2.0, 3.0);
+#endif
+
+//----------------|
+// :: Textures :: |
+//----------------|
+
     sampler sNormal
     {
-        // Launcher's canonical full-precision normal; the RG encoding is legacy only.
         Texture = BaBa_Launcher::NormalMap;
         MagFilter = LINEAR;
         MinFilter = LINEAR;
     };
-#else
-    texture2D normalTex
-    {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = RGBA16F;
-    };
-    sampler sNormal
-    {
-        Texture = normalTex;
-    };
-#endif
 
-    float3 SampleNeoNormal(float2 uv)
+#include ".\Includes\bb_bluenoise.fxh"
+
+    texture2D AO { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = R16F; };
+    sampler2D sAO { Texture = AO; };
+
+    texture2D GBufLow { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA16F; };
+    sampler2D sGBufLow { Texture = GBufLow; MagFilter = POINT; MinFilter = POINT; AddressU = Clamp; AddressV = Clamp; };
+
+    texture2D History0 { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA16F; };
+    sampler2D sHistory0 { Texture = History0; };
+    texture2D History1 { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA16F; };
+    sampler2D sHistory1 { Texture = History1; };
+
+    texture2D Denoised { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = R16F; };
+    sampler2D sDenoised { Texture = Denoised; AddressU = Clamp; AddressV = Clamp; };
+
+    texture2D RS_Prev { Width = 1; Height = 1; Format = R16F; };
+    sampler2D sRS_Prev { Texture = RS_Prev; MagFilter = POINT; MinFilter = POINT; };
+
+//----------------|
+// :: Functions ::|
+//----------------|
+
+    float3 SampleNeoNormal(float2 uv, float3 viewPos)
     {
-        float4 normalData = tex2Dlod(sNormal, float4(uv, 0.0, 0.0));
-#if _BABA_USE_LAUNCHER
-        return NM_SafeNormalize(normalData.rgb);
-#else
-        return NM_DecodeNormal(normalData.rg);
-#endif
+        float3 n = NM_SampleNormal(sNormal, uv);
+        return dot(n, -viewPos) < 0.0 ? -n : n;
     }
 
-    texture2D AO
+    float2 ACos(float2 x)
     {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = R8;
-    };
-    sampler2D sAO
-    {
-        Texture = AO;
-    };
-    
-    texture2D AOBlur
-    {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = R8;
-    };
-    sampler2D sAOBlur
-    {
-        Texture = AOBlur;
-    };
+        float2 ax = min(abs(x), 1.0);
+        float2 u = (HALF_PI_F + (-0.20491203466059038 + 0.04832927023878897 * ax) * ax) * sqrt(1.0 - ax);
+        return x >= 0.0 ? u : PI - u;
+    }
 
-    texture2D History0
+    float ViewDepthAtSPos(float2 spos)
     {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = R8;
-    };
-    sampler sHistory0
-    {
-        Texture = History0;
-    };
+        float2 px = floor(float2(spos.x, BUFFER_HEIGHT - spos.y)) + 0.5;
+        return GetDepthPoint(px * bb::PixelSize) * FAR_PLANE;
+    }
 
-    texture2D History1
+    float4 GetQuaternion(float3 to)
     {
-        Width = BUFFER_WIDTH;
-        Height = BUFFER_HEIGHT;
-        Format = R8;
-    };
-    sampler sHistory1
-    {
-        Texture = History1;
-    };
+        float3 xyz = float3(to.y, -to.x, 0.0);
+        float s = -to.z;
+        float u = rsqrt(max(1e-8, s * 0.5 + 0.5));
+        return float4(xyz * (u * 0.5), 1.0 / u);
+    }
 
-    //-------------|
-    // :: Utility::|
-    //-------------|
-
-    struct VS_OUTPUT
+    float3 Transform_Qz0(float3 v, float4 q)
     {
-        float4 vpos : SV_Position;
-        float2 uv : TEXCOORD0;
-        float2 pScale : TEXCOORD1;
-    };
+        float k = v.y * q.x - v.x * q.y;
+        float g = 2.0 * (v.z * q.w + k);
+        float3 r;
+        r.xy = v.xy + q.yx * float2(g, -g);
+        r.z = v.z + 2.0 * (q.w * k - v.z * dot(q.xy, q.xy));
+        return r;
+    }
+
+    float3 Transform_Vz0Qz0(float2 v, float4 q)
+    {
+        float o = q.x * v.y;
+        float c = q.y * v.x;
+        float3 b = float3(o - c, -o + c, o - c);
+        return float3(v, 0.0) + 2.0 * (b * q.yxw);
+    }
+
+    float2 SampleSliceDir(float3 vvsN, float rnd01)
+    {
+        float ang0 = rnd01 * PI;
+        float2 dir0 = float2(cos(ang0), sin(ang0));
+        float l = length(vvsN.xy);
+        float2 result = dir0;
+        if (l > 1e-6)
+        {
+            dir0 *= dot(dir0, vvsN.xy) < 0.0 ? -1.0 : 1.0;
+            float2 n = vvsN.xy / l;
+            float x = dir0.x * n.y - dir0.y * n.x;
+            float s = l + (l - l * l) * 0.15;
+
+            const float k = 0.21545;
+            float a = 0.5 + 0.5 / k;
+            float b = 0.5 - 0.5 / k;
+            float d = b * b;
+            float c = 4.0 / k;
+            float xs = 0.5 - 0.5 * s;
+            xs = a - sqrt(d + c * (xs * xs));
+            x *= xs;
+
+            float v = x > 0.0 ? 2.0 : 0.0;
+            float g = -k - 1.0;
+            float u = (abs(x) * k + g) * abs(x) + 1.0;
+            float y = abs(v - sqrt(saturate(u)));
+
+            float ys = 1.0 / s;
+            float2 dir;
+            dir.y = ys - ys * y;
+            dir.x = sqrt(saturate(1.0 - dir.y * dir.y));
+            result = float2(dir.x * n.x - dir.y * n.y, dir.y * n.x + dir.x * n.y);
+        }
+        return result;
+    }
+
+    float4 SliceRelCDF_Cos_Map(float angN, float cosN, float sinN)
+    {
+        float a = sinN * angN + cosN;
+        float b = cosN * 0.25;
+        float d = 1.0 / a;
+        return float4(d * 0.25, d * -0.25, (sinN * (PI * 0.25) + float2(b, a - b)) * d);
+    }
+
+#if _BABA_NEOSSAO_BITMASK
+    uint ArcBits(float2 hor01)
+    {
+        uint2 horInt = uint2(floor(hor01 * SECTOR_COUNT));
+        uint mX = horInt.x < 32u ? (0xFFFFFFFFu << horInt.x) : 0u;
+        uint mY = horInt.y != 0u ? (0xFFFFFFFFu >> (32u - horInt.y)) : 0u;
+        return mX & mY;
+    }
+#endif
+
+    float GTVBAO(int2 home, float lin, float3 normalOurs, float2 pScale, float4 rnd)
+    {
+        float2 rayStart = float2(home.x + 0.5, BUFFER_HEIGHT - (home.y + 0.5));
+        float2 ndcScale = 2.0 * bb::PixelSize * pScale;
+        float3 startRay = float3(rayStart * ndcScale - pScale, -1.0);
+        float3 normalVS = float3(normalOurs.xy, -normalOurs.z);
+        float3 positionVS = startRay * lin + normalVS * (lin * 0.0005);
+        float3 V = -normalize(positionVS);
+
+        float4 Q_toV = GetQuaternion(V);
+        float4 Q_fromV = Q_toV * float4(-1.0, -1.0, -1.0, 1.0);
+        float3 normalVVS = Transform_Qz0(normalVS, Q_fromV);
+
+        int sliceCount = (QualityLevel == 0) ? 1 : ((QualityLevel == 1) ? 2 : 4);
+        int raySteps = (QualityLevel == 3) ? 16 : 8;
+        float widthPx = clamp(AORadius / (lin * ndcScale.y), 2.0, MAX_MARCH_PX);
+        float logStep = log2(widthPx) / float(raySteps);
+
+        float visibility = 0.0;
+        [loop]
+        for (int i = 0; i < sliceCount; i++)
+        {
+            float4 r = frac(rnd + float(i) * float4(0.8566748838545, 0.7338918566271, 0.6287067210378, 0.5385972572236));
+
+            float3 smplDirVS = Transform_Vz0Qz0(SampleSliceDir(normalVVS, r.x), Q_toV);
+            float3 rayEnd = positionVS + smplDirVS * (lin * 0.01);
+            float2 rayDir = normalize((rayEnd.xy / -rayEnd.z + pScale) / ndcScale - rayStart);
+
+            float3 sliceN = cross(V, smplDirVS);
+            float3 projN = normalVS - sliceN * dot(normalVS, sliceN);
+            float cosN = min(dot(projN, V) * rsqrt(max(dot(projN, projN), 1e-12)), 1.0);
+            float side = dot(V, cross(sliceN, projN)) < 0.0 ? -1.0 : 1.0;
+            float angN = side * ACos(cosN.xx).x;
+            float sinN = side * sqrt(max(0.0, 1.0 - cosN * cosN));
+            float4 cdf = SliceRelCDF_Cos_Map(angN, cosN, sinN);
+
+#if _BABA_NEOSSAO_BITMASK
+            uint occBits = 0u;
+#else
+            float4 occ0 = 0.0, occ1 = 0.0, occ2 = 0.0, occ3 = 0.0;
+#endif
+            [loop]
+            for (int j = 0; j < 2 * raySteps; j++)
+            {
+                bool secondSide = j >= raySteps;
+                float d = secondSide ? 1.0 : -1.0;
+                float t = exp2(logStep * (secondSide ? 1.0 - r.z + float(j - raySteps) : r.z + float(j)));
+                float2 samplePos = rayStart + rayDir * (d * t);
+                float onScreen = all(samplePos >= 0.0) && all(samplePos < bb::ScreenSize) ? 1.0 : 0.0;
+
+                float sampleDepth = ViewDepthAtSPos(samplePos);
+                float3 ray = float3(samplePos * ndcScale - pScale, -1.0);
+                float3 front = ray * sampleDepth - positionVS;
+                float3 back = front + ray * Thickness;
+
+                float2 horCos = float2(dot(front, V), dot(back, V)) * rsqrt(float2(dot(front, front), dot(back, back)));
+                float2 phi2 = clamp(2.0 * (ACos(horCos) * d + angN), -PI, PI);
+                float2 map = secondSide ? cdf.yw : cdf.xz;
+                float2 hor01 = (sinN * phi2 + cos(angN - phi2)) * map.x + map.y;
+                hor01 = secondSide ? hor01 : hor01.yx;
+                hor01 = saturate(hor01 + r.w * (1.0 / SECTOR_COUNT)) * onScreen;
+#if _BABA_NEOSSAO_BITMASK
+                occBits = occBits | ArcBits(hor01);
+#else
+                float2 arc = floor(hor01 * SECTOR_COUNT);
+                occ0 = max(occ0, step(arc.x, SECTORS) * step(SECTORS + 1.0, arc.y));
+                occ1 = max(occ1, step(arc.x, SECTORS + 4.0) * step(SECTORS + 5.0, arc.y));
+                occ2 = max(occ2, step(arc.x, SECTORS + 8.0) * step(SECTORS + 9.0, arc.y));
+                occ3 = max(occ3, step(arc.x, SECTORS + 12.0) * step(SECTORS + 13.0, arc.y));
+#endif
+            }
+#if _BABA_NEOSSAO_BITMASK
+            visibility += 1.0 - float(countbits(occBits)) / SECTOR_COUNT;
+#else
+            visibility += 1.0 - dot(occ0 + occ1 + occ2 + occ3, 1.0) / SECTOR_COUNT;
+#endif
+        }
+        return visibility / float(sliceCount);
+    }
+
+/*--------------------.
+| :: Vertex Shaders :: |
+'--------------------*/
 
     void VS_NeoSSAO(in uint id : SV_VertexID, out VS_OUTPUT outStruct)
     {
-        outStruct.uv.x = (id == 2) ?
-        2.0 : 0.0;
-        outStruct.uv.y = (id == 1) ? 2.0 : 0.0;
-        outStruct.vpos = float4(outStruct.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-
-        float fov_rad = FOV * (PI / 180.0);
-        float y = tan(fov_rad * 0.5);
-        outStruct.pScale = float2(y * bb::AspectRatio, y);
+        VS_Barbatos_FullScreen(id, outStruct, FOV);
     }
 
-    float GetBayer8x8(float2 uv)
+    void VS_LowRes(in uint id : SV_VertexID, out VS_OUTPUT outStruct)
     {
-        int2 pixelPos = int2(uv * float2(BUFFER_WIDTH, BUFFER_HEIGHT));
-        static const int bayer[64] =
-        {
-            0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26,
-            12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
-             3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
-      
-       15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21
-        };
-        return float(bayer[(uint(pixelPos.x) % 8u) + (uint(pixelPos.y) % 8u) * 8u]) * (1.0 / 64.0);
+        VS_Barbatos_LowRes(id, outStruct, FOV, RenderScale);
     }
 
-    float GTAOFastAcos(float x)
+    void VS_Even(in uint id : SV_VertexID, out VS_OUTPUT outStruct)
     {
-        float res = -0.156583 * abs(x) + HALF_PI;
-        res *= sqrt(1.0 - abs(x));
-        return x >= 0 ? res : PI - res;
-    }
-    
-    float2 GTAOFastAcos(float2 x)
-    {
-        float2 res = -0.156583 * abs(x) + HALF_PI;
-        res *= sqrt(1.0 - abs(x));
-        return x >= 0 ? res : PI - res;
+        VS_Barbatos_LowRes(id, outStruct, FOV, ((uint(FRAME_COUNT) % 2u) == 0u) ? RenderScale : 0.0);
     }
 
-    uint UpdateSectors(float minHorizon, float maxHorizon, uint globalOccludedBitfield)
+    void VS_Odd(in uint id : SV_VertexID, out VS_OUTPUT outStruct)
     {
-        uint startHorizonInt = minHorizon * SECTOR_COUNT;
-        uint angleHorizonInt = ceil((maxHorizon - minHorizon) * SECTOR_COUNT);
-        uint angleHorizonBitfield = angleHorizonInt > 0 ?
-        (0xFFFFFFFF >> (SECTOR_COUNT - angleHorizonInt)) : 0;
-        uint currentOccludedBitfield = angleHorizonBitfield << startHorizonInt;
-        return globalOccludedBitfield | currentOccludedBitfield;
+        VS_Barbatos_LowRes(id, outStruct, FOV, ((uint(FRAME_COUNT) % 2u) != 0u) ? RenderScale : 0.0);
     }
 
-    //--------------------|
-    // :: Pixel Shaders ::|
-    //--------------------|
-    float4 PS_GenNormals(VS_OUTPUT input) : SV_Target
+/*--------------------.
+| :: Pixel Shaders :: |
+'--------------------*/
+
+
+    void PS_SSAO(VS_OUTPUT input, out float outAO : SV_Target0, out float4 outGBuf : SV_Target1)
     {
-        float depth = GetDepth(input.uv);
-        if (depth >= DepthThreshold)
-            return float4(NM_EncodeNormal(float3(0, 0, -1)), 0.0, depth);
-        float realDepthMult = EnableDepthMultiplier ? lerp(0.1, 5.0, DepthMultiplier) : 1.0;
-        float2 p = bb::PixelSize;
-        float3 p_c = UVToViewPos(input.uv, depth * FAR_PLANE * realDepthMult, input.pScale);
-
-        float2 uvL = input.uv - float2(p.x, 0);
-        float2 uvR = input.uv + float2(p.x, 0);
-        float2 uvT = input.uv - float2(0, p.y);
-        float2 uvB = input.uv + float2(0, p.y);
-
-        float depthL = GetDepth(uvL);
-        float depthR = GetDepth(uvR);
-        float depthT = GetDepth(uvT);
-        float depthB = GetDepth(uvB);
-
-        float3 p_l = UVToViewPos(uvL, depthL * FAR_PLANE * realDepthMult, input.pScale);
-        float3 p_r = UVToViewPos(uvR, depthR * FAR_PLANE * realDepthMult, input.pScale);
-        float3 p_t = UVToViewPos(uvT, depthT * FAR_PLANE * realDepthMult, input.pScale);
-        float3 p_b = UVToViewPos(uvB, depthB * FAR_PLANE * realDepthMult, input.pScale);
-
-        float4 edges = NM_CalculateDepthEdges(p_c.z, p_l.z, p_r.z, p_t.z, p_b.z);
-        float3 normal = NM_CalculateEdgeWeightedNormal(edges, p_c, p_l, p_r, p_t, p_b);
-
-        return float4(NM_EncodeNormal(normal), 0.0, depth);
-    }
-
-    float4 PS_SSAO(VS_OUTPUT input) : SV_Target
-    {
-        float2 scaled_uv = input.uv / RenderScale;
-        if (any(scaled_uv > 1.0))
+        outAO = 1.0;
+        outGBuf = 0.0;
+        if (any(input.uv > RenderScale))
             discard;
 
-        float center_depth = GetDepth(scaled_uv);
-        if (center_depth >= DepthThreshold)
-            return 1.0;
-        float realDepthMult = EnableDepthMultiplier ? lerp(0.1, 5.0, DepthMultiplier) : 1.0;
-        float2 invPScale = 1.0 / input.pScale;
-        float3 positionVS = UVToViewPos(scaled_uv, center_depth * FAR_PLANE * realDepthMult, input.pScale);
-        float3 normalVS = SampleNeoNormal(scaled_uv);
-        positionVS += normalVS * (0.005 * realDepthMult);
-        float3 V = normalize(-positionVS);
-        float random_val = GetBayer8x8(input.uv);
-        float stepDist = (max(AORadius, 0.01)) / float(RaySteps);
-        float centerZ = positionVS.z;
-        float totalVisibility = 0.0;
+        int2 home = int2(input.vpos.xy / RenderScale);
+        float2 uv = (float2(home) + 0.5) * bb::PixelSize;
+        float depth = GetDepth(uv);
+        float lin = depth * FAR_PLANE;
+        float3 normal = SampleNeoNormal(uv, UVToViewPos(uv, lin, input.pScale));
+        outGBuf = float4(normal, lin);
 
-        for (int i = 0; i < SampleCount; i++)
+        float fade = smoothstep(FadeDistance, 0.0, depth);
+        [branch]
+        if (depth < SKY_DEPTH && fade > 0.0)
         {
-            float angle = (float(i) + random_val) * (PI / float(SampleCount));
-            float2 dir = float2(cos(angle), sin(angle));
-            
-            float3 sliceN = normalize(cross(float3(dir, 0.0), V));
-            float3 projN = normalVS - sliceN * dot(normalVS, sliceN);
-            float projNLen = length(projN);
-            float cosN = dot(projN / (projNLen + 1e-6), V);
-            float3 T = cross(V, sliceN);
-            float N_angle = -sign(dot(projN, T)) * GTAOFastAcos(cosN);
-            float2 uvDir = (dir * invPScale * float2(0.5, -0.5));
-            float2 uvStep = (uvDir * stepDist) / (centerZ + 1e-6);
-
-            uint globalOccludedBitfield = 0;
-            for (int side = -1; side <= 1; side += 2)
-            {
-                float2 rayDir = dir * float(side);
-                float3 rayDirVS = float3(rayDir, 0); 
-                float marchProgress = random_val + 0.1;
-                [loop]
-                for (int j = 0; j < RaySteps; j++)
-                {
-                    float2 sample_uv = input.uv + (uvStep * float(side) * marchProgress);
-                    if (all(saturate(sample_uv) == sample_uv))
-                    {
-                        float sampleDepth = GetDepth(sample_uv);
-                        float currentDist = stepDist * marchProgress;
-                        float3 samplePosRay = positionVS + (rayDirVS * currentDist);
-                        float3 samplePosVS = samplePosRay * ((sampleDepth * FAR_PLANE) / centerZ);
-                        
-                        float3 deltaPos = samplePosVS - positionVS;
-                        float3 deltaPosBackface = deltaPos - V * Thickness;
-
-                        float2 frontBackHorizon = float2(dot(normalize(deltaPos), V), dot(normalize(deltaPosBackface), V));
-                        frontBackHorizon = GTAOFastAcos(frontBackHorizon);
-                        float2 horizonAngles = (float(side) * -frontBackHorizon - N_angle + HALF_PI) / PI;
-                        
-                        horizonAngles = saturate(horizonAngles);
-                        float minH = min(horizonAngles.x, horizonAngles.y);
-                        float maxH = max(horizonAngles.x, horizonAngles.y);
-                        
-                        globalOccludedBitfield = UpdateSectors(minH, maxH, globalOccludedBitfield);
-                    }
-                    marchProgress += 1.0;
-                }
-            }
-            
-            float occludedCount = countbits(globalOccludedBitfield);
-            totalVisibility += 1.0 - (occludedCount / float(SECTOR_COUNT));
+            float4 rnd = N_GetSpatialTemporalNoise4(input.vpos.xy, sTexBlueNoise, EnableTAA ? FRAME_COUNT : 0);
+            float visibility = GTVBAO(home, lin, normal, input.pScale, rnd);
+            outAO = lerp(1.0, pow(saturate(visibility), Intensity), fade);
         }
-
-        float visibility = totalVisibility / float(SampleCount);
-        float occlusion = 1.0 - visibility;
-        occlusion = pow(saturate(occlusion * Intensity), 2.0);
-        
-        float fade = smoothstep(FadeEnd * 2.0, FadeStart, center_depth);
-        occlusion *= fade;
-
-        return 1.0 - saturate(occlusion);
     }
-    
-    float4 PS_BilateralBlur(VS_OUTPUT input) : SV_Target
+
+    float4 ComputeTAA(VS_OUTPUT input, sampler sHistoryParams)
     {
-        float2 scaled_uv = input.uv / RenderScale;
-        if (any(scaled_uv > 1.0))
-            discard;
-        float2 texelSize = bb::PixelSize * 1.5;
-        float centerDepth = GetDepth(scaled_uv);
-        
-        hfloat totalWeight = 1.0;
-        hfloat totalAO = tex2D(sAO, input.uv).r;
-        const int2 offsets[14] =
+        float2 viewUV = input.uv / RenderScale;
+        float prevRenderScale = tex2Dlod(sRS_Prev, float4(0, 0, 0, 0)).x;
+        float4 result = float4(GetLod(sAO, input.uv).r, GetLod(sGBufLow, input.uv).w, 1.0, 0.0);
+
+        float rawDepth = TAA_GetStableDepth(viewUV);
+        float2 velocity = MV_GetVelocity(viewUV);
+        float2 reprojected_view_uv = viewUV + velocity;
+
+        [branch]
+        if (EnableTAA && FRAME_COUNT > 1 && abs(RenderScale - prevRenderScale) <= 0.001 && rawDepth < SKY_DEPTH &&
+            all(saturate(reprojected_view_uv) == reprojected_view_uv))
         {
-            int2(0, 1), int2(0, -1),
-            int2(0, 2), int2(0, -2),
-            int2(1, 0), int2(-1, 0),
-            int2(1, 1), int2(1, -1), int2(-1, 1), int2(-1, -1),
-            int2(1, 2), int2(1, -2), int2(-1, 2), int2(-1, -2)
-      
-        };
-
-        const float spatialWeights[14] =
-        {
-            0.8825, 0.8825, // w1
-            0.6065, 0.6065, // w3
-            0.8825, 0.8825, // w1
-            0.7788, 0.7788, 0.7788, 0.7788, // w2
-            0.5353, 0.5353, 0.5353, 0.5353 // w4
-       
-         };
-
-        float sharpnessMult = 1000.0 * BlurSharpness;
-
-        [unroll]
-        for (int k = 0; k < 14; k++)
-        {
-            float2 sampleUV = input.uv + (float2(offsets[k]) * texelSize);
-            float sampleDepth = GetDepth(sampleUV / RenderScale);
-            hfloat sampleAO = tex2D(sAO, sampleUV).r;
-
-            hfloat depthDiff = abs(centerDepth - sampleDepth);
-            hfloat weight = spatialWeights[k] * exp(-depthDiff * sharpnessMult);
-
-            totalAO += sampleAO * weight;
-            totalWeight += weight;
+            float geometry_confidence = TAA_GetNormalHistoryConfidence(viewUV, reprojected_view_uv, 1.0);
+            result = TAA_AccumulateLowRes(sAO, sHistoryParams, sGBufLow, input.uv, reprojected_view_uv, RenderScale,
+                MAX_HISTORY_FRAMES, geometry_confidence, velocity);
         }
-        
-        return totalAO / totalWeight;
+        return result;
     }
 
-    float4 PS_TAA(VS_OUTPUT input, sampler sHistory)
+    void PS_Temporal0(VS_OUTPUT input, out float4 outHistory : SV_Target)
     {
-        float2 scaled_uv = input.uv / RenderScale;
-        if (any(scaled_uv > 1.0))
+        outHistory = 1.0;
+        if (any(input.uv > RenderScale))
             discard;
-        float currentAO = tex2D(sAOBlur, input.uv).r; 
-        
-        if (!EnableTAA || FRAME_COUNT <= 1)
-            return currentAO;
-
-        // Gate on the far plane first, or this pass reprojects sky.
-        if (GetDepth(scaled_uv) >= 0.999)
-            return currentAO;
-
-        float2 velocity = MV_GetVelocity(input.uv);
-        float2 prevUV = scaled_uv + velocity;
-
-        // Reprojection check
-        if (any(prevUV < 0.0) || any(prevUV > 1.0))
-            return currentAO;
-
-        float historyAO = tex2D(sHistory, prevUV * RenderScale).r;
-
-        // Neighborhood Clamping 
-        float minNeighborhood = 1.0;
-        float maxNeighborhood = 0.0;
-        
-        float2 texel = bb::PixelSize / RenderScale;
-        [unroll]
-        for (int x = -1; x <= 1; x++)
-        {
-            [unroll]
-            for (int y = -1; y <= 1; y++)
-            {
-                float neighbor = tex2D(sAOBlur, (scaled_uv + float2(x, y) * texel) * RenderScale).r;
-                minNeighborhood = min(minNeighborhood, neighbor);
-                maxNeighborhood = max(maxNeighborhood, neighbor);
-            }
-        }
-        
-        // Clamp History 
-        historyAO = clamp(historyAO, minNeighborhood, maxNeighborhood);
-
-        // Confidence
-        float confidence = MV_GetConfidence(input.uv);
-        confidence = TAA_GetNormalHistoryConfidence(
-            scaled_uv, prevUV, TAA_GetStableDepth(scaled_uv, GetDepth(scaled_uv)), confidence);
-
-        // Blend
-        return lerp(currentAO, historyAO, TemporalStability * confidence);
+        outHistory = ComputeTAA(input, sHistory1);
     }
 
-    float4 PS_Accumulate0(VS_OUTPUT input) : SV_Target
+    void PS_Temporal1(VS_OUTPUT input, out float4 outHistory : SV_Target)
     {
-        if (uint(FRAME_COUNT) % 2u != 0u)
+        outHistory = 1.0;
+        if (any(input.uv > RenderScale))
             discard;
-        return PS_TAA(input, sHistory1);
+        outHistory = ComputeTAA(input, sHistory0);
     }
 
-    float4 PS_Accumulate1(VS_OUTPUT input) : SV_Target
+    void PS_Denoise(VS_OUTPUT input, out float outAO : SV_Target)
     {
-        if (uint(FRAME_COUNT) % 2u == 0u)
-            discard;
-        return PS_TAA(input, sHistory0);
+        if ((uint(FRAME_COUNT) % 2u) == 0u)
+            outAO = TAA_AtrousFilter(input.uv, sHistory0, sGBufLow, 1.0, RenderScale).r;
+        else
+            outAO = TAA_AtrousFilter(input.uv, sHistory1, sGBufLow, 1.0, RenderScale).r;
+    }
+
+    void PS_SaveScale(VS_OUTPUT input, out float outScale : SV_Target)
+    {
+        outScale = RenderScale;
     }
 
     float4 PS_Output(VS_OUTPUT input) : SV_Target
     {
-        float4 originalColor = GetColor(input.uv);
-        float occlusion = 1.0;
-
-        if (EnableTAA)
+        float4 color = GetColor(input.uv);
+        float depth = GetDepth(input.uv);
+        float ao = 1.0;
+        [branch]
+        if (depth < SKY_DEPTH)
         {
-            if (uint(FRAME_COUNT) % 2u == 0u)
-                occlusion = tex2D(sHistory0, input.uv).r;
-            else
-                occlusion = tex2D(sHistory1, input.uv).r;
-        }
-        else
-        {
-            occlusion = tex2D(sAOBlur, input.uv * RenderScale).r;
+            float lin = depth * FAR_PLANE;
+            float3 normal = SampleNeoNormal(input.uv, UVToViewPos(input.uv, lin, input.pScale));
+            ao = TAA_UpsampleOcclusion(input.uv, lin, normal, RenderScale, sDenoised, sGBufLow);
         }
 
-        if (ViewMode == 0) // Normal
-        {
-            originalColor.rgb *= occlusion;
-            originalColor.rgb = lerp(originalColor.rgb, OcclusionColor.rgb, 1.0 - occlusion);
-            return originalColor;
-        }
-        else if (ViewMode == 1) // AO Only
-            return occlusion;
-        else if (ViewMode == 2) // Depth
-            return GetDepth(input.uv);
-            
-        return originalColor;
+        if (ViewMode == 1)
+            return float4(ao.xxx, 1.0);
+        return float4(ApplyOcclusion(color.rgb, ao, OcclusionColor), color.a);
     }
 
     technique NeoSSAO
     <
-    ui_label = "BaBa: NeoSSAO";
-    ui_tooltip = "Requires 'BaBa: Launcher' enabled ABOVE this effect in the list.\n"
-                 "Without it, depth/normals will be invalid and the effect won't work correctly.\n"
-                 "To run standalone instead, set 'BABA_USE_LEGACY_PIPELINE' to 1 in the preprocessor definitions.";
+        ui_label = "BaBa: NeoSSAO";
+        ui_tooltip = "Requires 'BaBa: Launcher' enabled ABOVE this effect in the list.\n"
+                     "Without it, depth/normals will be invalid and the effect won't work correctly.";
     >
     {
-        #if !_BABA_USE_LAUNCHER
-        pass GenNormals
-        {
-            VertexShader = VS_NeoSSAO;
-            PixelShader = PS_GenNormals;
-            RenderTarget = normalTex;
-        }
-        #endif
         pass SSAOPass
         {
-            VertexShader = VS_NeoSSAO;
+            PrimitiveTopology = TRIANGLESTRIP;
+            VertexCount = 4;
+            VertexShader = VS_LowRes;
             PixelShader = PS_SSAO;
-            RenderTarget = AO;
+            RenderTarget0 = AO;
+            RenderTarget1 = GBufLow;
         }
-        pass DenoisePass
+        pass Temporal0
         {
-            VertexShader = VS_NeoSSAO;
-            PixelShader = PS_BilateralBlur;
-            RenderTarget = AOBlur;
-        }
-        pass Accumulate0
-        {
-            VertexShader = VS_NeoSSAO;
-            PixelShader = PS_Accumulate0;
+            PrimitiveTopology = TRIANGLESTRIP;
+            VertexCount = 4;
+            VertexShader = VS_Even;
+            PixelShader = PS_Temporal0;
             RenderTarget = History0;
         }
-        pass Accumulate1
+        pass Temporal1
+        {
+            PrimitiveTopology = TRIANGLESTRIP;
+            VertexCount = 4;
+            VertexShader = VS_Odd;
+            PixelShader = PS_Temporal1;
+            RenderTarget = History1;
+        }
+        pass Denoise
+        {
+            PrimitiveTopology = TRIANGLESTRIP;
+            VertexCount = 4;
+            VertexShader = VS_LowRes;
+            PixelShader = PS_Denoise;
+            RenderTarget = Denoised;
+        }
+        pass SaveScale
         {
             VertexShader = VS_NeoSSAO;
-            PixelShader = PS_Accumulate1;
-            RenderTarget = History1;
+            PixelShader = PS_SaveScale;
+            RenderTarget = RS_Prev;
         }
         pass OutputPass
         {

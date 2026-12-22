@@ -8,6 +8,7 @@
 |----------------------------------------------*/
 
 #include ".\Includes\bb_reshade.fxh"
+#define _BABA_COLOR_CONTROLS 0
 #include ".\Includes\bb_colorspace.fxh"
 
 namespace BaBa_NeuralSharpen
@@ -60,7 +61,6 @@ sampler sTexLuma { Texture = TexLuma; };
 // :: Functions ::|
 //----------------|
 
-// Shared implementation for both models; the weight arrays are parameters.
 min16float RunNetGeneric(float2 uv,
     const float4 Local_W[27], const float4 Local_B[3], const float4 Local_A[3],
     const float4 Mix_W[36], const float4 Mix_B[3], const float4 Mix_A[3],
@@ -68,7 +68,6 @@ min16float RunNetGeneric(float2 uv,
 {
     const float2 pixel = bb::PixelSize;
 
-    // LAYER 1: 3x3 Conv
     min16float4 L1_0 = (min16float4)Local_B[0];
     min16float4 L1_1 = (min16float4)Local_B[1];
     min16float4 L1_2 = (min16float4)Local_B[2];
@@ -88,18 +87,15 @@ min16float RunNetGeneric(float2 uv,
         }
     }
 
-    // PReLU 1
     L1_0 = max(0.0, L1_0) + min(0.0, L1_0) * (min16float4)Local_A[0];
     L1_1 = max(0.0, L1_1) + min(0.0, L1_1) * (min16float4)Local_A[1];
     L1_2 = max(0.0, L1_2) + min(0.0, L1_2) * (min16float4)Local_A[2];
 
-    // LAYER 2: 1x1 Dense
     min16float4 L2_0 = (min16float4)Mix_B[0];
     min16float4 L2_1 = (min16float4)Mix_B[1];
     min16float4 L2_2 = (min16float4)Mix_B[2];
 
     int m_idx = 0;
-    // Group 0
     L2_0.x += dot(L1_0, (min16float4)Mix_W[m_idx++]);
     L2_0.y += dot(L1_0, (min16float4)Mix_W[m_idx++]);
     L2_0.z += dot(L1_0, (min16float4)Mix_W[m_idx++]);
@@ -112,7 +108,6 @@ min16float RunNetGeneric(float2 uv,
     L2_0.y += dot(L1_2, (min16float4)Mix_W[m_idx++]);
     L2_0.z += dot(L1_2, (min16float4)Mix_W[m_idx++]);
     L2_0.w += dot(L1_2, (min16float4)Mix_W[m_idx++]);
-    // Group 1
     L2_1.x += dot(L1_0, (min16float4)Mix_W[m_idx++]);
     L2_1.y += dot(L1_0, (min16float4)Mix_W[m_idx++]);
     L2_1.z += dot(L1_0, (min16float4)Mix_W[m_idx++]);
@@ -125,7 +120,6 @@ min16float RunNetGeneric(float2 uv,
     L2_1.y += dot(L1_2, (min16float4)Mix_W[m_idx++]);
     L2_1.z += dot(L1_2, (min16float4)Mix_W[m_idx++]);
     L2_1.w += dot(L1_2, (min16float4)Mix_W[m_idx++]);
-    // Group 2
     L2_2.x += dot(L1_0, (min16float4)Mix_W[m_idx++]);
     L2_2.y += dot(L1_0, (min16float4)Mix_W[m_idx++]);
     L2_2.z += dot(L1_0, (min16float4)Mix_W[m_idx++]);
@@ -139,12 +133,10 @@ min16float RunNetGeneric(float2 uv,
     L2_2.z += dot(L1_2, (min16float4)Mix_W[m_idx++]);
     L2_2.w += dot(L1_2, (min16float4)Mix_W[m_idx++]);
 
-    // PReLU 2
     L2_0 = max(0.0, L2_0) + min(0.0, L2_0) * (min16float4)Mix_A[0];
     L2_1 = max(0.0, L2_1) + min(0.0, L2_1) * (min16float4)Mix_A[1];
     L2_2 = max(0.0, L2_2) + min(0.0, L2_2) * (min16float4)Mix_A[2];
 
-    // LAYER 3: Output
     min16float res = (min16float)Out_Bias;
     res += dot(L2_0, (min16float4)Out_W[0]);
     res += dot(L2_1, (min16float4)Out_W[1]);
@@ -179,9 +171,8 @@ void PS_Apply(float4 vpos : SV_Position, float2 uv : TexCoord, out float4 outCol
     min16float residual = RunNet(uv);
     min16float rawResidual = residual;
     float residualMagnitude = abs((float)rawResidual);
-    float normalizedResidual = saturate(residualMagnitude * 2.63); // 2.63 ~ 1/0.38
+    float normalizedResidual = saturate(residualMagnitude * 2.63);
 
-    // Debug Mode
     if (ViewMode == 2)
     {
         outColor = float4(normalizedResidual, normalizedResidual, normalizedResidual, 1.0);
@@ -206,7 +197,6 @@ void PS_Apply(float4 vpos : SV_Position, float2 uv : TexCoord, out float4 outCol
         residual *= (min16float)adaptationMask;
     }
 
-    // Debug Mode
     if (ViewMode == 1)
     {
         float debugRes = residual * Intensity;
@@ -218,7 +208,6 @@ void PS_Apply(float4 vpos : SV_Position, float2 uv : TexCoord, out float4 outCol
         const float2 pixel = bb::PixelSize;
         float lumaC = ycbcr.x;
 
-        // Cross-neighborhood sampling
         float lumaN = tex2D(sTexLuma, uv + float2( 0.0,      -pixel.y)).r;
         float lumaS = tex2D(sTexLuma, uv + float2( 0.0,       pixel.y)).r;
         float lumaE = tex2D(sTexLuma, uv + float2( pixel.x,   0.0    )).r;

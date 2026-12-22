@@ -1,7 +1,7 @@
 /*----------------------------------------------|
 | ::               S_Outline                 :: |
 '-----------------------------------------------|
-| Version: 1.0                                  |
+| Version: 1.1                                  |
 | Author: Barbatos                              |
 | License: MIT                                  |
 | successor to Outline.fx and Shading.fx        |
@@ -9,6 +9,7 @@
 '----------------------------------------------*/
 
 #include ".\Includes\bb_reshade.fxh"
+#define _BABA_COLOR_CONTROLS 1
 #include ".\Includes\bb_colorspace.fxh"
 #include ".\Includes\bb_depth.fxh"
 
@@ -38,6 +39,22 @@ uniform float OutlineThickness <
     ui_label = "Outline Thickness";
     ui_tooltip = "Sets the width of the outlines in pixels.";
 > = 1.5;
+
+uniform float FadeDistance <
+    ui_type = "drag";
+    ui_min = 0.001; ui_max = 1.0; ui_step = 0.001;
+    ui_category = "Outline Settings";
+    ui_label = "Fade Distance";
+    ui_tooltip = "Distance where the outlines are gone.\n1.0 = Off";
+> = 1.0;
+
+uniform float FadeSoftness <
+    ui_type = "drag";
+    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
+    ui_category = "Outline Settings";
+    ui_label = "Fade Softness";
+    ui_tooltip = "0.0 = Hard cut at the Fade Distance\n1.0 = Fades all the way from the camera";
+> = 0.5;
 
 uniform int OutlineMethod <
     ui_type = "combo";
@@ -128,11 +145,11 @@ uniform float timer < source = "timer"; >;
 
 float GetColorDifference(float3 color1, float3 color2)
 {
-    if (ColorDetectionMode == 0) // 0 = Luminance
+    if (ColorDetectionMode == 0)
     {
         return abs(GetLuminance(color1) - GetLuminance(color2));
     }
-    else // 1 = Full RGB
+    else
     {
         return length(color1 - color2);
     }
@@ -164,14 +181,17 @@ void PS_OutlineOnly(float4 vpos : SV_Position, float2 uv : TEXCOORD, out float4 
     };
     
     float depth_diff = 0.0;
-    if (OutlineMethod == 0 || OutlineMethod == 2 || OutlineMethod == 3)
+    float closest_depth = 0.0;
+    if (OutlineMethod != 1 || FadeDistance < 1.0)
     {
         float center_depth = GetDepth(uv);
+        closest_depth = center_depth;
         [unroll]
         for (int i = 0; i < 8; i++)
         {
             float sample_depth = GetDepth(uv + offsets[i] * bb::PixelSize * OutlineThickness + wobble_uv);
             depth_diff += abs(center_depth - sample_depth);
+            closest_depth = min(closest_depth, sample_depth);
         }
         depth_diff /= 8.0;
     }
@@ -212,8 +232,10 @@ void PS_OutlineOnly(float4 vpos : SV_Position, float2 uv : TEXCOORD, out float4 
     }
     
     outline_mask *= OutlineIntensity;
+
+    if (FadeDistance < 1.0)
+        outline_mask *= 1.0 - smoothstep(FadeDistance * (1.0 - FadeSoftness) - 0.0001, FadeDistance, closest_depth);
     
-    // Debug view
     if (DebugView == 1)
     {
         outColor = float4(outline_mask.xxx, 1.0);
@@ -229,8 +251,7 @@ technique BaBa_S_Outline
 <
     ui_label = "BaBa: S Outline";
     ui_tooltip = "Requires 'BaBa: Launcher' enabled ABOVE this effect in the list.\n"
-                 "Without it, depth will be invalid and the effect won't work correctly.\n"
-                 "To run standalone instead, set 'BABA_USE_LEGACY_PIPELINE' to 1 in the preprocessor definitions.";
+                 "Without it, depth will be invalid and the effect won't work correctly.";
 >
 {
     pass Outline

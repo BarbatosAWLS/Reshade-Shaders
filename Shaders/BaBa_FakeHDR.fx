@@ -5,6 +5,7 @@
 | License: CC0                                     |
 '-------------------------------------------------*/
 
+#include ".\Includes\bb_reshade.fxh"
 #include ".\Includes\bb_noise.fxh"
 
 namespace BaBa_FakeHDR
@@ -55,33 +56,9 @@ namespace BaBa_FakeHDR
         MagFilter = LINEAR;
     };
 
-    texture BackBufferTex : COLOR;
-
-    sampler Color
-    {
-        Texture = BackBufferTex;
-    };
-    
 //----------------|
 // :: Functions ::|
 //----------------|
-
-    struct VSOUT
-    {
-        float4 vpos : SV_Position;
-        float2 texcoord : TEXCOORD0;
-    };
-
-    VSOUT MainVS(in uint id : SV_VertexID)
-    {
-        VSOUT o;
-        
-        o.texcoord.x = (id == 2) ? 2.0 : 0.0;
-        o.texcoord.y = (id == 1) ? 2.0 : 0.0;
-        o.vpos = float4(o.texcoord * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-        
-        return o;
-    }
 
     float3 ApplyDither(const float3 color, const float2 pixelPos)
     {
@@ -108,13 +85,13 @@ namespace BaBa_FakeHDR
         return lerp(col0, col1, sliceFrac);
     }
 
-    float3 MainPS(VSOUT i) : SV_Target
+    float3 MainPS(float4 vpos : SV_Position, float2 texcoord : TEXCOORD) : SV_Target
     {
-        const float3 color = tex2D(Color, i.texcoord).rgb;
+        const float3 color = tex2D(bb::BackBuffer, texcoord).rgb;
         const float3 lut_output = ApplyLUT(SamplerLUT, color, Preset);
         const float3 final_color = lerp(color, lut_output, Strength);
         
-        return ApplyDither(final_color, i.vpos.xy);
+        return ApplyDither(final_color, vpos.xy);
     }
 
     technique BaBa_FakeHDR
@@ -124,7 +101,7 @@ namespace BaBa_FakeHDR
     {
         pass
         {
-            VertexShader = MainVS;
+            VertexShader = PostProcessVS;
             PixelShader = MainPS;
         }
     }
