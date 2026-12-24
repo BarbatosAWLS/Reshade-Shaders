@@ -317,8 +317,14 @@ float4 NM_PlaneFitDepth(int2 home, sampler sDepth, float2 pScale, bool fit)
     return float4(n, NM_SafeDepth(zc));
 }
 
+float NM_BrokenMark(float3 n)
+{
+    return saturate(2.0 - 2.0 * length(n) - 0.02);
+}
+
 static const float NM_UP_OFF = 0.35;
 static const float NM_UP_SMOOTH = 0.997;
+static const float NM_UP_BROKEN_DEPTH = 0.05;
 static const float NM_UP_ALIKE = 0.9;
 static const float NM_UP_ALIKE_COARSE = 0.7;
 
@@ -349,11 +355,19 @@ float3 NM_UpsampleTaps(int2 p, float3 pc, sampler sDepth, sampler sHalf, float2 
     float w[4];
     float3 sum = 0.0;
     float nearest = 1e6;
+    float mark = 0.0, marks = 0.0;
+    float3 surface = 0.0;
     [unroll]
     for (int i = 0; i < 4; i++)
     {
         int2 q = min(block + int2(i % 2, i / 2) * odd, last);
         float4 s = tex2Dfetch(sHalf, q, 0);
+        float close = (abs(s.w - pc.z) < NM_UP_BROKEN_DEPTH * pc.z) ? 1.0 : 0.0;
+        float m = NM_BrokenMark(s.xyz);
+        s.xyz = NM_SafeNormalize(s.xyz);
+        surface += s.xyz * close;
+        mark += m * close;
+        marks += close;
         float off = (s.w < 0.999) ? NM_OffPlane(NM_PixelRay(q * 2, pScale) * tex2Dfetch(sDepth, q * 2, 0).r - pc, s.xyz) : 1e3;
         normal[i] = s.xyz;
         w[i] = rcp(off * off + 0.0025 + noise * noise);
@@ -376,6 +390,8 @@ float3 NM_UpsampleTaps(int2 p, float3 pc, sampler sDepth, sampler sHalf, float2 
         }
         sum = (smoothed && total > 0.05) ? sum : own;
     }
+    if (smoothed && marks > 0.0)
+        sum = lerp(NM_SafeNormalize(sum), NM_SafeNormalize(surface), smoothstep(0.1, 0.5, mark / marks));
     return sum;
 }
 

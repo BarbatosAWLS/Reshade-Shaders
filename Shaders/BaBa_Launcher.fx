@@ -1,7 +1,7 @@
 /*----------------------------------------------|
 | :: BaBa Launcher                           :: |
 |-----------------------------------------------|
-| Version: 1.1.0                                |
+| Version: 1.1.1                                |
 | Author: Barbatos                              |
 | License: MIT                                  |
 |-----------------------------------------------|
@@ -60,7 +60,7 @@ uniform int NORMAL_STABILITY <
     ui_category = "Normals";
     ui_label = "Stability";
     ui_min = 0; ui_max = 3; ui_step = 1;
-    ui_tooltip = "Reuses previous frames to stop the normals from flickering.\n\n"
+    ui_tooltip = "Reuses previous frames to stop the normals and the edges of objects from flickering.\n\n"
                  "0 = Off\n"
                  "1 = Low\n"
                  "2 = Medium\n"
@@ -96,11 +96,9 @@ uniform int TEXTURED_NORMALS <
 
 namespace Barbatos_Flow
 {
-    float SpeedFall(float2 velocity, float fall)
-    {
-        return rcp(1.0 + fall * length(velocity * bb::ScreenSize) * (1080.0 / BUFFER_HEIGHT));
-    }
-
+    //---------------|
+    // :: Textures ::|
+    //---------------|
     texture2D tCurrLuma
     {
         Width = BUFFER_WIDTH;
@@ -195,6 +193,16 @@ namespace Barbatos_Flow
     texture2D tPrevConfidence { Width = BUFFER_WIDTH / 4; Height = BUFFER_HEIGHT / 4; Format = RG16F; };
     sampler2D sPrevConfidence { Texture = tPrevConfidence; MagFilter = LINEAR; MinFilter = LINEAR; AddressU = CLAMP; AddressV = CLAMP; };
 
+    texture2D tEdge { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA16F; };
+    sampler2D sEdge { Texture = tEdge; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    texture2D tPrevEdge { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA16F; };
+    sampler2D sPrevEdge { Texture = tPrevEdge; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+
+    texture2D tNormalHalfA { Width = (BUFFER_WIDTH + 1) / 2; Height = (BUFFER_HEIGHT + 1) / 2; Format = RGBA16F; };
+    sampler2D sNormalHalfA { Texture = tNormalHalfA; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    texture2D tNormalHalfB { Width = (BUFFER_WIDTH + 1) / 2; Height = (BUFFER_HEIGHT + 1) / 2; Format = RGBA16F; };
+    sampler2D sNormalHalfB { Texture = tNormalHalfB; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+
     sampler2D sFlowDepthPoint { Texture = BaBa_Launcher::LinearDepth; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
     sampler2D sFlowDepthLinear { Texture = BaBa_Launcher::LinearDepth; MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = LINEAR; AddressU = CLAMP; AddressV = CLAMP; };
 
@@ -241,6 +249,7 @@ namespace Barbatos_Flow
     storage2D stFlowHasDepth { Texture = tFlowHasDepth; };
     storage2D stGlobalFlow { Texture = tGlobalFlow; };
     storage2D stNormalTextured { Texture = BaBa_Launcher::NormalTextured; };
+    storage2D stFinalFlow { Texture = tDenseFlow_B; };
     storage2D stCoarseFlowL4 { Texture = tCoarseFlowL4; };
     storage2D stModelGate { Texture = tModelGate; };
     storage2D stPrevFlow { Texture = tPrevFlow; };
@@ -261,49 +270,10 @@ namespace Barbatos_Flow
     //----------------|
     // :: Functions ::|
     //----------------|
-#if BABA_LAUNCHER_DEBUG
-    float3 MotionToColor(float2 motion)
+    float SpeedFall(float2 velocity, float fall)
     {
-        float angle = atan2(-motion.y, -motion.x) / 6.283 + 0.5;
-        float raw_length = length(motion) / (15.0 * bb::PixelSize.x);
-        float compressed = raw_length / (1.0 + raw_length * 1.4);
-        float boosted = pow(compressed, 0.5);
-        float magnitude = saturate(lerp(compressed, boosted, saturate(raw_length * 3.0)));
-        float3 hsv = float3(angle, 1, magnitude);
-        float4 K = float4(1, 2.0 / 3.0, 1.0 / 3.0, 3);
-        float3 p = abs(frac(hsv.xxx + K.xyz) * 6 - K.www);
-        return hsv.z * lerp(K.xxx, clamp(p - K.xxx, 0, 1), hsv.y) + 0.1;
+        return rcp(1.0 + fall * length(velocity * bb::ScreenSize) * (1080.0 / BUFFER_HEIGHT));
     }
-
-    float sdSegment(float2 p, float2 a, float2 b)
-    {
-        float2 pa = p - a;
-        float2 ba = b - a;
-        float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-6));
-        return length(pa - ba * h);
-    }
-
-    // Based on Inigo Quilez's sdTriangle
-    float sdTriangle(float2 p, float2 p0, float2 p1, float2 p2)
-    {
-        float2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
-        float2 v0 = p - p0, v1 = p - p1, v2 = p - p2;
-        float2 pq0 = v0 - e0 * saturate(dot(v0, e0) / dot(e0, e0));
-        float2 pq1 = v1 - e1 * saturate(dot(v1, e1) / dot(e1, e1));
-        float2 pq2 = v2 - e2 * saturate(dot(v2, e2) / dot(e2, e2));
-        float s = sign(e0.x * e2.y - e0.y * e2.x);
-        float2 d0 = float2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));
-        float2 d1 = float2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));
-        float2 d2 = float2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));
-        float2 d = min(min(d0, d1), d2);
-        return -sqrt(d.x) * sign(d.y);
-    }
-
-    float ArrowCoverage(float dist, float aaWidth)
-    {
-        return saturate(0.5 - dist / max(aaWidth, 1e-4));
-    }
-#endif
 
     float4 FlowRho(float4 linear_depth)
     {
@@ -422,7 +392,7 @@ namespace Barbatos_Flow
     }
 
 #if _BABA_FLOW_COMPUTE
-    //--- Turn guess (AeonSR) ------------------------------------------------
+    //=== Turn guess
     static const float2 FLOW_TURN_NORM = float2(2.0 * BUFFER_WIDTH / BUFFER_HEIGHT, 2.0);
 
     static const float FLOW_TURN_FOCAL2 = 2.6;
@@ -908,9 +878,9 @@ namespace Barbatos_Flow
         return result;
     }
 
-    //--------------------|
-    // :: Pixel Shaders ::|
-    //--------------------|
+    //-------------------|
+    // :: Optical Flow ::|
+    //-------------------|
     static const float FLOW_HDR_PAPER_WHITE = 2.5;
 
     float3 FlowPQToScRGB(float3 e)
@@ -1219,7 +1189,7 @@ namespace Barbatos_Flow
 #endif
 
 #if _BABA_FLOW_COMPUTE
-    //--- Frame turn (AeonSR CSSeed) -----------------------------------------
+    //=== Frame turn
     static const uint SEED_COLS = 48u;
     static const uint SEED_MAX_ROWS = 40u;
     static const int SEED_REACH = 12;
@@ -1564,7 +1534,7 @@ namespace Barbatos_Flow
                 float3 total = 0.0;
                 [loop]
                 for (uint q3 = 0u; q3 < SEED_FINE_SLICES; ++q3)
-                    total += gsSeedP[min(fc, kFine - 1u) * SEED_FINE_SLICES + q3];
+                    total += gsSeedP[(fc < kFine ? fc : kFine - 1u) * SEED_FINE_SLICES + q3];
                 fshift = (total.z > 0.0) ? (total.x - total.y) / total.z : 0.0;
             }
             barrier();
@@ -1817,95 +1787,13 @@ namespace Barbatos_Flow
     }
 #endif
 
-#if BABA_LAUNCHER_DEBUG
-    float4 PS_Debug(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
-    {
-        if (DEBUG_VIEW == 1)
-            return float4(MotionToColor(GetLod(BaBa_Launcher::sMotionVectors, uv).xy), 1);
-
-        if (DEBUG_VIEW == 2)
-        {
-            static const float ARROW_THICKNESS  = 1.2;
-            static const float ARROW_OUTLINE     = 1.0;
-            static const float CELL_SIZE         = 28.0;
-            static const float ARROWHEAD_LENGTH  = 6.0;
-            static const float ARROWHEAD_WIDTH   = 3.0;
-            static const float AA_WIDTH          = 1.4;
-            static const float MAX_ARROW_LENGTH  = CELL_SIZE - 6.0;
-
-            float3 base_color = GetColor(uv).rgb;
-            float2 screen_size = float2(BUFFER_WIDTH, BUFFER_HEIGHT);
-            float2 pixel_pos = uv * screen_size;
-            float2 grid_pixel_pos = (floor(pixel_pos / CELL_SIZE) + 0.5) * CELL_SIZE;
-            float2 motion_grid = grid_pixel_pos * bb::PixelSize;
-
-            float2 motion = GetLod(BaBa_Launcher::sMotionVectors, motion_grid).xy;
-            float2 motion_pixels = motion * screen_size;
-            float motion_magnitude = length(motion_pixels);
-
-            if (motion_magnitude < 0.5)
-                return float4(base_color, 1.0);
-
-            float arrow_length = clamp(motion_magnitude * 3.0, 8.0, MAX_ARROW_LENGTH);
-            float2 arrow_dir  = NM_SafeNormalize(float3(-motion_pixels, 0.0)).xy;
-            float2 arrow_perp = float2(-arrow_dir.y, arrow_dir.x);
-
-            float shaft_length = max(arrow_length - ARROWHEAD_LENGTH * 0.65, 0.0);
-            float2 shaft_start = grid_pixel_pos;
-            float2 shaft_end   = grid_pixel_pos + arrow_dir * shaft_length;
-            float2 arrow_tip   = grid_pixel_pos + arrow_dir * arrow_length;
-            float2 head_base_l = shaft_end + arrow_perp * ARROWHEAD_WIDTH;
-            float2 head_base_r = shaft_end - arrow_perp * ARROWHEAD_WIDTH;
-
-            float dist_shaft = sdSegment(pixel_pos, shaft_start, shaft_end) - ARROW_THICKNESS;
-            float dist_head  = sdTriangle(pixel_pos, arrow_tip, head_base_l, head_base_r);
-            float dist_arrow = min(dist_shaft, dist_head);
-
-            float outline_mask = ArrowCoverage(dist_arrow - ARROW_OUTLINE, AA_WIDTH);
-            float fill_mask     = ArrowCoverage(dist_arrow, AA_WIDTH);
-
-            float head_t = saturate(dot(pixel_pos - grid_pixel_pos, arrow_dir) / max(arrow_length, 1e-4));
-            float3 arrow_color = MotionToColor(motion) * lerp(0.8, 1.2, head_t);
-
-            float3 result = lerp(base_color, float3(0.02, 0.02, 0.02), outline_mask);
-            result = lerp(result, arrow_color, fill_mask);
-            return float4(result, 1.0);
-        }
-
-        if (DEBUG_VIEW == 3)
-        {
-            float confidence = GetLod(BaBa_Launcher::sMotionConfidence, uv).x;
-            float3 confidenceColor;
-            if (confidence < 0.5)
-                confidenceColor = lerp(float3(1.0, 0.0, 0.0), float3(1.0, 1.0, 0.0), confidence * 2.0);
-            else
-                confidenceColor = lerp(float3(1.0, 1.0, 0.0), float3(0.0, 1.0, 0.0), (confidence - 0.5) * 2.0);
-            return float4(confidenceColor, 1.0);
-        }
-
-        if (DEBUG_VIEW == 4)
-        {
-            float depth = GetLod(BaBa_Launcher::sLinearDepth, uv).r;
-            float visibleDepth = pow(saturate(depth), 0.25);
-            return float4(visibleDepth.xxx, 1.0);
-        }
-
-        if (DEBUG_VIEW == 5)
-        {
-            float3 normal = BaBa_Launcher_SampleNormal(uv);
-            return float4(normal * 0.5 + 0.5, 1.0);
-        }
-
-        return GetColor(uv);
-    }
-#endif
-
 #if __RENDERER__ < 0xa000
     float2 PS_SpatialFilterL3(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return Median(sCoarseFlowL3_A, uv); }
     float2 PS_SpatialFilterL2(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return Median(sCoarseFlowL2_A, uv); }
     float2 PS_SpatialFilterL1(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return Median(sCoarseFlowL1_A, uv); }
     float2 PS_SpatialFilterL0(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return Median(sCoarseFlowL0_A, uv); }
 #endif
+
     float2 PS_SmoothFlow(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
         return RefineFlow(sDenseFlow_M, uv, rcp(tex2Dsize(sDenseFlow_M, 0)));
@@ -1917,15 +1805,13 @@ namespace Barbatos_Flow
     groupshared float gsRefLuma[_BABA_REFINE_TILE * _BABA_REFINE_TILE];
     groupshared float gsRefDepth[_BABA_REFINE_TILE * _BABA_REFINE_TILE];
     groupshared float gsRefConf[_BABA_REFINE_TILE * _BABA_REFINE_TILE];
-    storage2D stFinalFlow { Texture = tDenseFlow_B; };
 #endif
 
     static const float CONFIDENCE_ALPHA_RISE = 0.15;
     static const float CONFIDENCE_ALPHA_FALL = 0.60;
     static const float CONFIDENCE_FALL_DEADBAND = 0.08;
 
-
-    //--- Flicker guard -----------------------------------------------------
+    //=== Flicker guard
     static const float FLICKER_JUMP_LO = 0.15;
     static const float FLICKER_JUMP_HI = 0.5;
     static const float FLICKER_SHARE_LO = 0.3;
@@ -2029,10 +1915,9 @@ namespace Barbatos_Flow
     }
 
 #if _BABA_FLOW_COMPUTE
-    //=====================================================================
-    // Camera model, ported from AeonSR (src/motion/optical_flow_shaders.inl)
-    //=====================================================================
-
+    //-------------------|
+    // :: Camera Model ::|
+    //-------------------|
 #if RESHADE_DEPTH_INPUT_IS_LOGARITHMIC
     #define _BABA_MODEL_HAS_DEPTH 0
 #else
@@ -2241,7 +2126,7 @@ namespace Barbatos_Flow
         return ModelSupport() * (1.0 - smoothstep(0.7, 0.85, IsNaN1(at_rest) ? 0.0 : at_rest));
     }
 
-    //--- Structure ---------------------------------------------------------
+    //=== Structure
     void TensorsOf(float2 L[81], out float3 fine, out float3 coarse)
     {
         float2 sxx = 0.0, sxy = 0.0, syy = 0.0;
@@ -2475,7 +2360,7 @@ namespace Barbatos_Flow
         tex2Dstore(stStructQ, int2(id.xy), float4(angle, aniso, strength, rho));
     }
 
-    //--- The fit's terms ---------------------------------------------------
+    //=== Fit terms
     void ModelAddSample(inout float4 acc[_BABA_MODEL_ACC], float w, float3 I, float2 x, float2 xm, float2 xp,
                         float rho, float den)
     {
@@ -2525,9 +2410,9 @@ namespace Barbatos_Flow
             th[k] = identity ? ((k == 0 || k == 4) ? 1.0 : 0.0) : ThetaAt(k, 0);
     }
 
-    bool ModelRests(uint iter, bool cold) { return !cold && (iter==1u||iter==2u || false); }
+    bool ModelRests(uint iter, bool cold) { return !cold && (iter == 1u || iter == 2u); }
 
-    bool ModelPhotoSparse(uint iter) { return iter==5u||iter==6u; }
+    bool ModelPhotoSparse(uint iter) { return iter == 5u || iter == 6u; }
 
     uint ModelIter() { return uint(tex2Dfetch(sTheta, int2(8, 1), 0).r); }
 
@@ -2746,7 +2631,7 @@ namespace Barbatos_Flow
         ModelStoreTerms(acc, gi, gid.y * groups_x + gid.x);
     }
 
-    //--- The solve ---------------------------------------------------------
+    //=== Solve
     static const uint MODEL_TYPE[11] = { 0, 0, 0, 1, 1, 1, 2, 2, 0, 1, 2 };
     static const uint MODEL_FACTOR[11] = { 1, 2, 0, 1, 2, 0, 1, 2, 3, 3, 3 };
     static const uint MODEL_MONO[16] = { 0, 1, 2, 3, 1, 4, 5, 6, 2, 5, 7, 8, 3, 6, 8, 9 };
@@ -2930,7 +2815,7 @@ namespace Barbatos_Flow
 
     groupshared float gsFit[11];
 
-    //--- Publish -----------------------------------------------------------
+    //=== Publish
     float ProbeApart(float a[11], float b[11])
     {
         float d = 0.0;
@@ -3026,7 +2911,7 @@ namespace Barbatos_Flow
         tex2Dstore(stThetaPub, int2(15, 0), float4(ModelFrameStamp(FRAME_COUNT), 0.0, 0.0, 0.0));
     }
 
-    //--- Decision ----------------------------------------------------------
+    //=== Decision
     float CurrLuma0(float2 uv) { return tex2Dlod(sCurrLuma, float4(uv, 0, 0)).r; }
     float PrevLuma0(float2 uv) { return tex2Dlod(sPrevLuma, float4(uv, 0, 0)).r; }
 
@@ -3098,7 +2983,7 @@ namespace Barbatos_Flow
         return sqrt(e * (1.0 / 16.0));
     }
 
-    //--- Near surfaces: scenery or weapon
+    //=== Near surfaces
     static const uint NEAR_VOTE_COLS = 40u;
     static const uint NEAR_VOTE_ROWS = 24u;
     static const float NEAR_VOTE_MIN = 4.0;
@@ -3393,7 +3278,7 @@ namespace Barbatos_Flow
         return kept;
     }
 
-    //--- Published confidence ----------------------------------------------
+    //=== Published confidence
     static const float TRUST_SPEED_FALL = 0.04;
 
     float TrustLog(float e) { return log2(e + 1.0 / 1024.0) * 0.25 + 1.25; }
@@ -3594,7 +3479,7 @@ namespace Barbatos_Flow
         trusted = MotionTrust(id, sc, th, alpha, along, depth_on);
     }
 
-    //--- Fuse --------------------------------------------------------------
+    //=== Fuse
     float PixelRho(float2 uv, bool ignore_near)
     {
         float4 a = FlowRho(tex2DgatherR(sFlowDepthPoint, uv - 0.5 * bb::PixelSize));
@@ -3669,7 +3554,7 @@ namespace Barbatos_Flow
         outConfidence = saturate(conf) * SpeedFall(flow, TRUST_SPEED_FALL);
     }
 
-    //--- Depth from motion (AeonSR) ----------------------------------------
+    //=== Depth from motion
     static const float DFM_RHO_MAX = 0.58;
     static const float DFM_BOOT_MEAN = 0.3;
     static const float DFM_BOOT_SPREAD = 0.12;
@@ -4118,6 +4003,9 @@ namespace Barbatos_Flow
     }
 #endif
 
+    //------------------------|
+    // :: Depth and Normals ::|
+    //------------------------|
     struct PrepassVS_OUTPUT
     {
         float4 vpos : SV_Position;
@@ -4139,23 +4027,98 @@ namespace Barbatos_Flow
         output.pScale = ReconstructionScale();
     }
 
-    void PS_DepthLuma(PrepassVS_OUTPUT input, out float depth : SV_Target0, out float luma : SV_Target1)
+    //=== Edge flicker guard
+    static const float DEPTH_FLIP = 0.02;
+    static const float DEPTH_WOBBLE = 0.004;
+    static const float DEPTH_WOBBLE_SHARE = 0.9;
+    static const float FLIP_RISE = 0.1;
+    static const float FLIP_FALL = 0.03;
+    static const float FLIP_HOLD = 0.12;
+
+    static const int2 NORMAL_RING[16] = { int2(-2, -2), int2(-1, -2), int2(0, -2), int2(1, -2), int2(2, -2), int2(-2, -1), int2(2, -1), int2(-2, 0),
+                                          int2(2, 0), int2(-2, 1), int2(2, 1), int2(-2, 2), int2(-1, 2), int2(0, 2), int2(1, 2), int2(2, 2) };
+
+    float2 PackEdgeNormal(float3 n)
+    {
+        n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+        return n.z <= 0.0 ? n.xy : (1.0 - abs(n.yx)) * (n.xy >= 0.0 ? 1.0 : -1.0);
+    }
+
+    float3 UnpackEdgeNormal(float2 e)
+    {
+        float3 n = float3(e, abs(e.x) + abs(e.y) - 1.0);
+        n.xy = n.z <= 0.0 ? n.xy : (1.0 - abs(n.yx)) * (n.xy >= 0.0 ? 1.0 : -1.0);
+        return NM_SafeNormalize(n);
+    }
+
+    void PS_DepthLuma(PrepassVS_OUTPUT input, out float depth : SV_Target0, out float luma : SV_Target1, out float4 edge : SV_Target2)
     {
         depth = NM_SafeDepth(bb::GetLinearizedDepth(input.uv));
+        edge = float4(depth, 0.0, tex2Dfetch(sPrevEdge, int2(input.vpos.xy), 0).zw);
+        [branch]
+        if (NORMAL_STABILITY > 0 && FRAME_COUNT > 1)
+        {
+            float2 velocity = GetLod(BaBa_Launcher::sMotionVectors, input.uv).xy;
+            float2 previousUV = input.uv + (IsInvalidFlow(velocity) ? 0.0 : velocity);
+            float still = IsInvalidFlow(velocity) ? 0.0 : saturate(1.0 - length(velocity * bb::ScreenSize) / 4.0);
+            float2 before = GetLod(sPrevEdge, previousUV).xy;
+            bool known = all(previousUV >= 0.0) && all(previousUV <= 1.0) && before.x > 0.0 && !IsNaN1(before.x) && !IsNaN1(before.y);
+            bool held = known && before.y < 0.0;
+            float moved = abs(before.x - depth) / max(min(before.x, depth), 1e-6);
+            bool same = moved <= (held ? DEPTH_FLIP : lerp(DEPTH_FLIP, DEPTH_WOBBLE, still));
+            float flipped = same == held ? 1.0 : 0.0;
+            edge.y = known ? lerp(saturate(abs(before.y)), flipped, flipped > 0.0 ? FLIP_RISE : FLIP_FALL) : 0.0;
+            [branch]
+            if (edge.y > FLIP_HOLD)
+            {
+                float front = depth, back = depth, bend = 0.0;
+                [unroll]
+                for (int i = 0; i < 4; i++)
+                {
+                    float2 o = (i < 3 ? float2(i - 1, -1.0) : float2(-1.0, 0.0)) * bb::PixelSize;
+                    float a = NM_SafeDepth(bb::GetLinearizedDepth(input.uv + o));
+                    float b = NM_SafeDepth(bb::GetLinearizedDepth(input.uv - o));
+                    front = min(front, min(a, b));
+                    back = max(back, max(a, b));
+                    bend = max(bend, abs(depth / max(a, 1e-6) + depth / max(b, 1e-6) - 2.0));
+                }
+                bool replaced = bend > DEPTH_FLIP && depth - front > DEPTH_FLIP * front;
+                float steady = lerp(depth, clamp(before.x, front, back), DEPTH_WOBBLE_SHARE * still);
+                [branch]
+                if (still > 0.0 && held && !same && !replaced && before.x < depth)
+                {
+                    float nearest = DEPTH_FLIP * before.x;
+                    [loop]
+                    for (int k = 0; k < 16; k++)
+                    {
+                        float a = NM_SafeDepth(bb::GetLinearizedDepth(input.uv + float2(NORMAL_RING[k]) * bb::PixelSize));
+                        bool closer = abs(a - before.x) < nearest;
+                        nearest = closer ? abs(a - before.x) : nearest;
+                        front = closer ? a : front;
+                        replaced = replaced || closer;
+                    }
+                }
+                front = lerp(front, before.x, abs(before.x - front) < DEPTH_FLIP * front ? DEPTH_WOBBLE_SHARE * still : 0.0);
+                depth = replaced ? front : (moved < DEPTH_FLIP ? steady : depth);
+                edge.x = depth;
+                edge.y = replaced ? -edge.y : edge.y;
+            }
+        }
         luma = CurrentLuma(input.uv);
     }
 
-    //=== Half resolution normal smoothing
+    //=== Normal smoothing
     static const float NORMAL_HISTORY_SHARE[4] = { 0.0, 0.6, 0.88, 0.95 };
     static const float NORMAL_HISTORY_AGREE_LO = 0.9;
     static const float NORMAL_HISTORY_AGREE_HI = 0.985;
     static const float NORMAL_HISTORY_DEPTH = 0.1;
+    static const float NORMAL_BROKEN_LO = 0.8;
+    static const float NORMAL_BROKEN_HI = 0.93;
+    static const float NORMAL_BROKEN_DEPTH = 0.05;
+    static const float NORMAL_BROKEN_KEEP = 0.8;
+    static const float NORMAL_BROKEN_SHARE = 0.93;
+    static const float NORMAL_BROKEN_SHARE_FAST = 0.75;
     static const float NORMAL_UNKNOWN_TURN_FALL = 0.1;
-
-    texture2D tNormalHalfA { Width = (BUFFER_WIDTH + 1) / 2; Height = (BUFFER_HEIGHT + 1) / 2; Format = RGBA16F; };
-    sampler2D sNormalHalfA { Texture = tNormalHalfA; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
-    texture2D tNormalHalfB { Width = (BUFFER_WIDTH + 1) / 2; Height = (BUFFER_HEIGHT + 1) / 2; Format = RGBA16F; };
-    sampler2D sNormalHalfB { Texture = tNormalHalfB; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
 
     float4 HalfNormalLevel(float4 vpos, float2 pScale, sampler sPacked, int level, int stepPx, int kind)
     {
@@ -4185,6 +4148,7 @@ namespace Barbatos_Flow
     void PS_NormalFacet1(PrepassVS_OUTPUT input, out float4 outNormal : SV_Target) { outNormal = HalfNormalLevel(input.vpos, input.pScale, sNormalHalfB, 3, 2, 1); }
     void PS_NormalFacet2(PrepassVS_OUTPUT input, out float4 outNormal : SV_Target) { outNormal = HalfNormalLevel(input.vpos, input.pScale, sNormalHalfA, 3, 4, 2); }
 
+    //=== Normal stability
     struct TemporalVS_OUTPUT
     {
         float4 vpos : SV_Position;
@@ -4227,6 +4191,7 @@ namespace Barbatos_Flow
             current = NM_UnpackNormalDepth(tex2Dfetch(sNormalHalfB, home, 0));
         else
             current = NM_FacetSmoothLattice(home, 8, true, sNormalHalfB, input.pScale);
+        float mark = 0.0;
 
         float2 uv = (float2(home * 2) + 0.5) * bb::PixelSize;
         float2 velocity = GetLod(BaBa_Launcher::sMotionVectors, uv).xy;
@@ -4239,17 +4204,40 @@ namespace Barbatos_Flow
             float2 at = (previousUV * bb::ScreenSize - 0.5) * 0.5;
             int2 base = int2(floor(at));
             float2 f = at - float2(base);
+            float3 lo = current.rgb, hi = current.rgb, other = current.rgb, mean = 0.0;
+            float3 around[9];
+            float least = 1.0;
+            [unroll]
+            for (int k = 0; k < 9; k++)
+            {
+                float3 n = NM_UnpackNormalDepth(tex2Dfetch(sNormalHalfB, clamp(home + int2(k % 3, k / 3) - 1, 0, size - 1), 0)).rgb;
+                around[k] = n;
+                mean += n;
+                lo = min(lo, n);
+                hi = max(hi, n);
+                float a = dot(n, current.rgb);
+                other = (a < least) ? n : other;
+                least = min(least, a);
+            }
+            float twoSided = 0.0;
+            [unroll]
+            for (int m = 0; m < 9; m++)
+                twoSided += max(dot(around[m], current.rgb), dot(around[m], other)) / 9.0;
+            float broken = 1.0 - smoothstep(NORMAL_BROKEN_LO, NORMAL_BROKEN_HI, twoSided);
             float3 previous = 0.0;
-            float share = 0.0;
+            float share = 0.0, wasBroken = 0.0, seen = 0.0;
             [unroll]
             for (int i = 0; i < 4; i++)
             {
                 int2 o = int2(i % 2, i / 2);
                 float4 h = tex2Dfetch(BaBa_Launcher::sNormalHistory1, clamp(base + o, 0, size - 1), 0);
+                float marked = NM_BrokenMark(h.rgb);
                 h.rgb = NM_SafeNormalize(h.r * input.turnX.xyz + h.g * input.turnY + h.b * input.turnZ);
                 float w = (o.x == 0 ? 1.0 - f.x : f.x) * (o.y == 0 ? 1.0 - f.y : f.y);
-                w *= smoothstep(NORMAL_HISTORY_AGREE_LO, NORMAL_HISTORY_AGREE_HI, dot(current.rgb, h.rgb)) *
-                    (abs(current.a - h.a) < NORMAL_HISTORY_DEPTH * max(current.a, h.a) ? 1.0 : 0.0);
+                w *= abs(current.a - h.a) < NORMAL_HISTORY_DEPTH * max(current.a, h.a) ? 1.0 : 0.0;
+                wasBroken += marked * w;
+                seen += w;
+                w *= max(max(broken, marked), smoothstep(NORMAL_HISTORY_AGREE_LO, NORMAL_HISTORY_AGREE_HI, dot(current.rgb, h.rgb)));
                 previous += h.rgb * w;
                 share += w;
             }
@@ -4260,22 +4248,37 @@ namespace Barbatos_Flow
 #endif
             flowConfidence = !IsNaN1(flowConfidence) ? saturate(flowConfidence) : 0.0;
             flowConfidence *= lerp(SpeedFall(velocity, NORMAL_UNKNOWN_TURN_FALL), 1.0, input.turnX.w);
-            previous /= max(share, 1e-3);
-            float3 lo = current.rgb, hi = current.rgb;
-            [unroll]
-            for (int k = 0; k < 9; k++)
+            broken = (seen > 1e-3) ? lerp(broken, wasBroken / seen, NORMAL_BROKEN_KEEP) : broken;
+            [branch]
+            if (broken > 0.0)
             {
-                float3 n = NM_UnpackNormalDepth(tex2Dfetch(sNormalHalfB, clamp(home + int2(k % 3, k / 3) - 1, 0, size - 1), 0)).rgb;
-                lo = min(lo, n);
-                hi = max(hi, n);
+                [unroll]
+                for (int g = 0; g < 16; g++)
+                {
+                    int2 o = NORMAL_RING[g];
+                    float4 n = NM_UnpackNormalDepth(tex2Dfetch(sNormalHalfB, clamp(home + o, 0, size - 1), 0));
+                    mean += n.rgb * (abs(n.a - current.a) < NORMAL_BROKEN_DEPTH * current.a ? 1.0 : 0.0);
+                }
+                float3 smoothed = NM_SafeNormalize(mean);
+                current.rgb = NM_SafeNormalize(lerp(current.rgb, smoothed, broken));
+                lo = lerp(lo, -1.0, broken);
+                hi = lerp(hi, 1.0, broken);
             }
+            previous /= max(share, 1e-3);
             previous = clamp(previous, lo, hi);
             if (share > 1e-3)
-                current.rgb = lerp(current.rgb, previous, saturate(NORMAL_HISTORY_SHARE[clamp(NORMAL_STABILITY, 0, 3)] * flowConfidence * share));
+            {
+                float steady = NORMAL_HISTORY_SHARE[clamp(NORMAL_STABILITY, 0, 3)] * flowConfidence;
+                float brokenShare = lerp(NORMAL_BROKEN_SHARE, NORMAL_BROKEN_SHARE_FAST, saturate(length(velocity * bb::ScreenSize) / 4.0));
+                current.rgb = lerp(current.rgb, previous, saturate(lerp(steady, brokenShare, broken) * share));
+            }
+            mark = broken;
         }
-        return NM_SanitizeNormalData(current);
+        current = NM_SanitizeNormalData(current);
+        return float4(current.rgb * (1.0 - 0.5 * mark), current.a);
     }
 
+    //=== Published normals
     struct PublishVS_OUTPUT
     {
         float4 vpos : SV_Position;
@@ -4296,23 +4299,75 @@ namespace Barbatos_Flow
     void VS_NormalPublish(in uint id : SV_VertexID, out PublishVS_OUTPUT output) { VS_NormalPublishIf(id, TEXTURED_NORMALS <= 0, output); }
     void VS_NormalPublishTextured(in uint id : SV_VertexID, out PublishVS_OUTPUT output) { VS_NormalPublishIf(id, TEXTURED_NORMALS > 0, output); }
 
-    float4 PublishedNormal(PublishVS_OUTPUT input)
+    static const float NORMAL_FLIP = 0.985;
+    static const float NORMAL_FLIP_SHARE = 0.92;
+    static const float NORMAL_FLIP_SHARE_FAST = 0.6;
+
+    float4 PublishedNormal(PublishVS_OUTPUT input, out float4 edge)
     {
-        return NM_UpsampleLattice(int2(input.vpos.xy), BaBa_Launcher::sLinearDepth, BaBa_Launcher::sNormalHistory0, input.pScale, input.noise, NORMAL_SMOOTHING > 0);
+        int2 home = int2(input.vpos.xy);
+        edge = tex2Dfetch(sEdge, home, 0);
+        float4 normal = NM_UpsampleLattice(home, BaBa_Launcher::sLinearDepth, BaBa_Launcher::sNormalHistory0,
+                                           input.pScale, input.noise, NORMAL_SMOOTHING > 0);
+        [branch]
+        if (NORMAL_STABILITY > 0 && FRAME_COUNT > 1)
+        {
+            float2 velocity = tex2Dfetch(BaBa_Launcher::sMotionVectors, home, 0).xy;
+            float2 at = input.vpos.xy - 0.5 + (IsInvalidFlow(velocity) ? 0.0 : velocity * bb::ScreenSize);
+            int2 size = int2(BUFFER_WIDTH, BUFFER_HEIGHT);
+            float3 before = UnpackEdgeNormal(tex2Dfetch(sEdge, clamp(int2(floor(at + 0.5)), 0, size - 1), 0).zw);
+            bool known = all(at >= 0.0) && all(at <= float2(size - 1)) && !IsNaN1(before.x + before.y + before.z);
+            [branch]
+            if (known && dot(before, normal.rgb) < NORMAL_FLIP)
+            {
+                float rate = lerp(abs(edge.y), 1.0, FLIP_RISE);
+                edge.y = edge.y < 0.0 ? -rate : rate;
+                [branch]
+                if (rate > FLIP_HOLD)
+                {
+                    int2 base = int2(floor(at));
+                    float2 f = at - float2(base);
+                    float3 held = 0.0;
+                    [unroll]
+                    for (int i = 0; i < 4; i++)
+                    {
+                        int2 o = int2(i % 2, i / 2);
+                        float3 n = UnpackEdgeNormal(tex2Dfetch(sEdge, clamp(base + o, 0, size - 1), 0).zw);
+                        held += n * (o.x == 0 ? 1.0 - f.x : f.x) * (o.y == 0 ? 1.0 - f.y : f.y);
+                    }
+                    int2 lattice = int2((BUFFER_WIDTH + 1) / 2, (BUFFER_HEIGHT + 1) / 2);
+                    float3 lo = normal.rgb, hi = normal.rgb;
+                    [unroll]
+                    for (int k = 0; k < 9; k++)
+                    {
+                        int2 q = clamp(int2(input.vpos.xy * 0.5) + int2(k % 3, k / 3) - 1, 0, lattice - 1);
+                        float3 n = NM_SafeNormalize(tex2Dfetch(BaBa_Launcher::sNormalHistory0, q, 0).rgb);
+                        lo = min(lo, n);
+                        hi = max(hi, n);
+                    }
+                    held = clamp(held, lo, hi);
+                    float share = lerp(NORMAL_FLIP_SHARE, NORMAL_FLIP_SHARE_FAST, saturate(length(velocity * bb::ScreenSize) / 8.0));
+                    normal.rgb = NM_SafeNormalize(lerp(normal.rgb, held, share));
+                }
+            }
+        }
+        edge.zw = PackEdgeNormal(normal.rgb);
+        return normal;
     }
 
-    void PS_NormalPublish(PublishVS_OUTPUT input, out float4 normal : SV_Target0, out float luma : SV_Target1)
+    void PS_NormalPublish(PublishVS_OUTPUT input, out float4 normal : SV_Target0, out float luma : SV_Target1, out float4 edge : SV_Target2)
     {
-        normal = PublishedNormal(input);
+        normal = PublishedNormal(input, edge);
         luma = tex2Dfetch(sCurrLuma, int2(input.vpos.xy), 0).r;
     }
 
-    //=== Textured Normals
+    //=== Textured normals
     static const float TEXTURED_NORMAL_STRENGTH[4] = { 0.0, 0.5, 1.5, 4.0 };
 
-    void PS_NormalPublishTextured(PublishVS_OUTPUT input, out float4 normal : SV_Target0, out float luma : SV_Target1, out float4 geometric : SV_Target2)
+    void PS_NormalPublishTextured(PublishVS_OUTPUT input, out float4 normal : SV_Target0, out float luma : SV_Target1,
+                                  out float4 geometric : SV_Target2, out float4 edge : SV_Target3)
     {
-        geometric = PublishedNormal(input);
+        geometric = PublishedNormal(input, edge);
 #if _BABA_FLOW_COMPUTE
         geometric = f16tof32(f32tof16(geometric));
 #endif
@@ -4324,6 +4379,137 @@ namespace Barbatos_Flow
                 TEXTURED_NORMAL_STRENGTH[clamp(TEXTURED_NORMALS, 0, 3)], 0.0);
     }
 
+#if BABA_LAUNCHER_DEBUG
+    //------------|
+    // :: Debug ::|
+    //------------|
+    float3 MotionToColor(float2 motion)
+    {
+        float angle = atan2(-motion.y, -motion.x) / 6.283 + 0.5;
+        float raw_length = length(motion) / (15.0 * bb::PixelSize.x);
+        float compressed = raw_length / (1.0 + raw_length * 1.4);
+        float boosted = pow(compressed, 0.5);
+        float magnitude = saturate(lerp(compressed, boosted, saturate(raw_length * 3.0)));
+        float3 hsv = float3(angle, 1, magnitude);
+        float4 K = float4(1, 2.0 / 3.0, 1.0 / 3.0, 3);
+        float3 p = abs(frac(hsv.xxx + K.xyz) * 6 - K.www);
+        return hsv.z * lerp(K.xxx, clamp(p - K.xxx, 0, 1), hsv.y) + 0.1;
+    }
+
+    float sdSegment(float2 p, float2 a, float2 b)
+    {
+        float2 pa = p - a;
+        float2 ba = b - a;
+        float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-6));
+        return length(pa - ba * h);
+    }
+
+    // Based on Inigo Quilez's sdTriangle
+    float sdTriangle(float2 p, float2 p0, float2 p1, float2 p2)
+    {
+        float2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
+        float2 v0 = p - p0, v1 = p - p1, v2 = p - p2;
+        float2 pq0 = v0 - e0 * saturate(dot(v0, e0) / dot(e0, e0));
+        float2 pq1 = v1 - e1 * saturate(dot(v1, e1) / dot(e1, e1));
+        float2 pq2 = v2 - e2 * saturate(dot(v2, e2) / dot(e2, e2));
+        float s = sign(e0.x * e2.y - e0.y * e2.x);
+        float2 d0 = float2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));
+        float2 d1 = float2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));
+        float2 d2 = float2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));
+        float2 d = min(min(d0, d1), d2);
+        return -sqrt(d.x) * sign(d.y);
+    }
+
+    float ArrowCoverage(float dist, float aaWidth)
+    {
+        return saturate(0.5 - dist / max(aaWidth, 1e-4));
+    }
+
+    float4 PS_Debug(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (DEBUG_VIEW == 1)
+            return float4(MotionToColor(GetLod(BaBa_Launcher::sMotionVectors, uv).xy), 1);
+
+        if (DEBUG_VIEW == 2)
+        {
+            static const float ARROW_THICKNESS  = 1.2;
+            static const float ARROW_OUTLINE     = 1.0;
+            static const float CELL_SIZE         = 28.0;
+            static const float ARROWHEAD_LENGTH  = 6.0;
+            static const float ARROWHEAD_WIDTH   = 3.0;
+            static const float AA_WIDTH          = 1.4;
+            static const float MAX_ARROW_LENGTH  = CELL_SIZE - 6.0;
+
+            float3 base_color = GetColor(uv).rgb;
+            float2 screen_size = float2(BUFFER_WIDTH, BUFFER_HEIGHT);
+            float2 pixel_pos = uv * screen_size;
+            float2 grid_pixel_pos = (floor(pixel_pos / CELL_SIZE) + 0.5) * CELL_SIZE;
+            float2 motion_grid = grid_pixel_pos * bb::PixelSize;
+
+            float2 motion = GetLod(BaBa_Launcher::sMotionVectors, motion_grid).xy;
+            float2 motion_pixels = motion * screen_size;
+            float motion_magnitude = length(motion_pixels);
+
+            if (motion_magnitude < 0.5)
+                return float4(base_color, 1.0);
+
+            float arrow_length = clamp(motion_magnitude * 3.0, 8.0, MAX_ARROW_LENGTH);
+            float2 arrow_dir  = NM_SafeNormalize(float3(-motion_pixels, 0.0)).xy;
+            float2 arrow_perp = float2(-arrow_dir.y, arrow_dir.x);
+
+            float shaft_length = max(arrow_length - ARROWHEAD_LENGTH * 0.65, 0.0);
+            float2 shaft_start = grid_pixel_pos;
+            float2 shaft_end   = grid_pixel_pos + arrow_dir * shaft_length;
+            float2 arrow_tip   = grid_pixel_pos + arrow_dir * arrow_length;
+            float2 head_base_l = shaft_end + arrow_perp * ARROWHEAD_WIDTH;
+            float2 head_base_r = shaft_end - arrow_perp * ARROWHEAD_WIDTH;
+
+            float dist_shaft = sdSegment(pixel_pos, shaft_start, shaft_end) - ARROW_THICKNESS;
+            float dist_head  = sdTriangle(pixel_pos, arrow_tip, head_base_l, head_base_r);
+            float dist_arrow = min(dist_shaft, dist_head);
+
+            float outline_mask = ArrowCoverage(dist_arrow - ARROW_OUTLINE, AA_WIDTH);
+            float fill_mask     = ArrowCoverage(dist_arrow, AA_WIDTH);
+
+            float head_t = saturate(dot(pixel_pos - grid_pixel_pos, arrow_dir) / max(arrow_length, 1e-4));
+            float3 arrow_color = MotionToColor(motion) * lerp(0.8, 1.2, head_t);
+
+            float3 result = lerp(base_color, float3(0.02, 0.02, 0.02), outline_mask);
+            result = lerp(result, arrow_color, fill_mask);
+            return float4(result, 1.0);
+        }
+
+        if (DEBUG_VIEW == 3)
+        {
+            float confidence = GetLod(BaBa_Launcher::sMotionConfidence, uv).x;
+            float3 confidenceColor;
+            if (confidence < 0.5)
+                confidenceColor = lerp(float3(1.0, 0.0, 0.0), float3(1.0, 1.0, 0.0), confidence * 2.0);
+            else
+                confidenceColor = lerp(float3(1.0, 1.0, 0.0), float3(0.0, 1.0, 0.0), (confidence - 0.5) * 2.0);
+            return float4(confidenceColor, 1.0);
+        }
+
+        if (DEBUG_VIEW == 4)
+        {
+            float depth = GetLod(BaBa_Launcher::sLinearDepth, uv).r;
+            float visibleDepth = pow(saturate(depth), 0.25);
+            return float4(visibleDepth.xxx, 1.0);
+        }
+
+        if (DEBUG_VIEW == 5)
+        {
+            float3 normal = BaBa_Launcher_SampleNormal(uv);
+            return float4(normal * 0.5 + 0.5, 1.0);
+        }
+
+        return GetColor(uv);
+    }
+#endif
+
+    //----------------|
+    // :: Technique ::|
+    //----------------|
     technique BaBa_Launcher <
         ui_label = "BaBa: Launcher";
         ui_tooltip = "Shared depth, smoothed normals and dense optical flow prepass.";
@@ -4332,9 +4518,9 @@ namespace Barbatos_Flow
         //=== Shared depth and luma pyramid
         pass { VertexShader = VS_Prepass;
         PixelShader = PS_DepthLuma;
-        RenderTarget0 = BaBa_Launcher::LinearDepth; RenderTarget1 = tCurrLuma; GenerateMipMaps = true; }
+        RenderTarget0 = BaBa_Launcher::LinearDepth; RenderTarget1 = tCurrLuma; RenderTarget2 = tEdge; GenerateMipMaps = true; }
 
-        //=== Optical Flow
+        //=== Optical flow
 #if _BABA_FLOW_COMPUTE
         pass { ComputeShader = CS_Seed<256, 1>; DispatchSizeX = 1; DispatchSizeY = 1; }
         pass { ComputeShader = CS_CoarseTop<_BABA_FLOW_WIDE_SIDE, _BABA_FLOW_WIDE_SIDE>;
@@ -4381,7 +4567,7 @@ namespace Barbatos_Flow
         pass { VertexShader = VS_FlowDense;
         PixelShader = PS_FlowDense; RenderTarget = tDenseFlow_A; }
 
-        // === Confidence Map for the Flow field
+        //=== Flow confidence
         pass { VertexShader = PostProcessVS;
         PixelShader = PS_MedianConfidence; RenderTarget0 = tDenseFlow_M; RenderTarget1 = tConfidence; }
 
@@ -4389,14 +4575,13 @@ namespace Barbatos_Flow
         pass { VertexShader = PostProcessVS;
         PixelShader = PS_SmoothFlow; RenderTarget = tDenseFlow_B; }
 
-        // === Global Flow
+        //=== Global flow
         pass { VertexShader = PostProcessVS;
         PixelShader = PS_GlobalFlow; RenderTarget0 = tGlobalFlow; RenderTarget1 = BaBa_Launcher::NormalTextured; }
 #endif
 
-        //=== Export the Flow
 #if _BABA_FLOW_COMPUTE
-        //=== Camera model (AeonSR)
+        //=== Camera model
         pass { ComputeShader = CS_FlowRefine<8, 8>;
         DispatchSizeX = (_BABA_MODEL_Q_W + 7) / 8; DispatchSizeY = (_BABA_MODEL_Q_H + 7) / 8; }
         pass { ComputeShader = CS_ModelTerms<8, 8>; DispatchSizeX = _BABA_MODEL_GX_E; DispatchSizeY = _BABA_MODEL_GY_E; }
@@ -4425,13 +4610,14 @@ namespace Barbatos_Flow
         pass { ComputeShader = CS_ExportFlow<8, 8>;
         DispatchSizeX = (_BABA_MODEL_Q_W + 7) / 8; DispatchSizeY = (_BABA_MODEL_Q_H + 7) / 8; }
 #else
+        //=== Published flow
         pass { VertexShader = PostProcessVS;
         PixelShader = PS_PublishFlow; RenderTarget0 = BaBa_Launcher::MotionVectors; RenderTarget1 = BaBa_Launcher::MotionConfidence; }
         pass { VertexShader = PostProcessVS;
         PixelShader = PS_ExportFlow; RenderTarget0 = tPrevFlow; RenderTarget1 = tPrevConfidence; }
 #endif
 
-        //=== Normal smoothing and temporal stabilisation
+        //=== Normal smoothing and stability
         pass { VertexShader = VS_Prepass;
         PixelShader = PS_NormalSmooth1; RenderTarget0 = tNormalHalfA; RenderTarget1 = BaBa_Launcher::NormalHistory1; }
 
@@ -4449,17 +4635,16 @@ namespace Barbatos_Flow
 
         //=== Published normals
         pass { VertexShader = VS_NormalPublish;
-        PixelShader = PS_NormalPublish; RenderTarget0 = BaBa_Launcher::NormalMap; RenderTarget1 = tPrevLuma; }
+        PixelShader = PS_NormalPublish; RenderTarget0 = BaBa_Launcher::NormalMap; RenderTarget1 = tPrevLuma; RenderTarget2 = tPrevEdge; }
 
         pass { VertexShader = VS_NormalPublishTextured;
         PixelShader = PS_NormalPublishTextured; RenderTarget0 = BaBa_Launcher::NormalMap; RenderTarget1 = tPrevLuma;
-        RenderTarget2 = BaBa_Launcher::NormalGeometric; GenerateMipMaps = true; }
+        RenderTarget2 = BaBa_Launcher::NormalGeometric; RenderTarget3 = tPrevEdge; GenerateMipMaps = true; }
 
-        //=== Debug pass
 #if BABA_LAUNCHER_DEBUG
+        //=== Debug
         pass { VertexShader = PostProcessVS;
         PixelShader = PS_Debug; }
 #endif
-
     }
 }
